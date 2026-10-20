@@ -759,6 +759,8 @@ set( COMMON_SRCS
     clipboard.cpp
     commit.cpp
     draw_panel_gal.cpp
+    edit_journal.cpp
+    journal_replayer.cpp
     gal_display_options_common.cpp
     gr_text.cpp
     eda_base_frame.cpp
@@ -910,6 +912,7 @@ add_dependencies( common compoundfilereader )  # used by altium_parser.cpp
 
 target_link_libraries( common
     libcontext
+    SQLite::SQLite3
     kimath
     kiplatform
     kicommon

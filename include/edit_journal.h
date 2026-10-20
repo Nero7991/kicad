@@ -1,0 +1,191 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 3
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, you may find one here:
+ * http://www.gnu.org/licenses/gpl-3.0.html
+ * or you may search the http://www.gnu.org website for the version 3 license,
+ * or you may write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ */
+
+#pragma once
+
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <wx/string.h>
+
+struct sqlite3;
+struct sqlite3_stmt;
+
+extern const wxChar* const traceEditJournal;
+
+
+/**
+ * One item-level change inside a journaled commit.  Strings are UTF-8 S-expressions produced by
+ * the editor's own file formatter, so they can be parsed back by KiCad.
+ */
+struct EDIT_JOURNAL_CHANGE
+{
+    std::string                kiid;
+    std::string                itemType; ///< KICAD_T name, e.g. "PCB_TRACE_T"
+    std::string                change;   ///< "add" | "modify" | "delete"
+    std::string                sheet;    ///< schematic screen file, relative to the project
+    std::optional<std::string> before;   ///< absent on add
+    std::optional<std::string> after;    ///< absent on delete
+};
+
+
+/**
+ * Append-only, per-project log of committed edits (see docs/features).
+ *
+ * All public methods are called from the UI thread and only queue work.  A private writer
+ * thread owns the SQLite connection, so editing never waits on disk I/O.  Callers must
+ * serialize items before handing them over; the journal never touches KiCad items.
+ */
+class EDIT_JOURNAL
+{
+public:
+    enum class EDITOR
+    {
+        PCB,
+        SCH
+    };
+
+    /// Sequence numbers identify events within one EDIT_JOURNAL session.  They let undo and
+    /// redo events refer to the commit they reverse before the database has assigned its id.
+    using SEQ = uint64_t;
+
+    static constexpr int SCHEMA_VERSION = 1;
+
+    /// Warn (trace) once the writer falls this far behind.
+    static constexpr size_t BACKLOG_WARNING = 1000;
+
+    explicit EDIT_JOURNAL( EDITOR aEditor );
+    ~EDIT_JOURNAL();
+
+    EDIT_JOURNAL( const EDIT_JOURNAL& ) = delete;
+    EDIT_JOURNAL& operator=( const EDIT_JOURNAL& ) = delete;
+
+    /**
+     * True when journaling is switched on, either by the common preference
+     * edit_journal.enabled or the KICAD_EDIT_JOURNAL=1 environment variable.
+     */
+    static bool IsEnabled();
+
+    /// @return the journal path for a project file (foo.kicad_pro -> foo.kicad_journal).
+    static wxString JournalPathForProject( const wxString& aProjectFullPath );
+
+    static wxString FileExtension() { return wxS( "kicad_journal" ); }
+
+    /// Read a whole file for a snapshot.  @return empty on failure.
+    static std::string ReadFileContent( const wxString& aPath );
+
+    /**
+     * Merge changes to the same item (same sheet and KIID) within one commit, keeping the
+     * first before-state and the last after-state.  An add followed by a delete cancels out.
+     */
+    static std::vector<EDIT_JOURNAL_CHANGE> Coalesce( std::vector<EDIT_JOURNAL_CHANGE> aChanges );
+
+    /**
+     * Open (creating if needed) the journal database.  Closes any journal already open.
+     * @return false if the database could not be opened or initialized.
+     */
+    bool Open( const wxString& aPath );
+
+    /// Drain the queue, stop the writer and close the database.
+    void Close();
+
+    bool            IsOpen() const { return m_db != nullptr; }
+    const wxString& GetPath() const { return m_path; }
+    EDITOR          GetEditor() const { return m_editor; }
+
+    SEQ  LogCommit( const wxString& aLabel, std::vector<EDIT_JOURNAL_CHANGE> aChanges );
+    void LogUndo( const wxString& aLabel, SEQ aRef );
+    void LogRedo( const wxString& aLabel, SEQ aRef );
+
+    /**
+     * Record the full content of project files, as an anchor for replay.
+     * @param aFiles pairs of (path relative to the project, file content).
+     */
+    SEQ LogSnapshot( const wxString& aLabel, std::vector<std::pair<std::string, std::string>> aFiles );
+
+    /// Block until every queued record has been written.
+    void Flush();
+
+    size_t PendingCount() const;
+
+    /// @return the database id of a session event, once written; 0 if unknown.
+    int64_t EventIdForSeq( SEQ aSeq ) const;
+
+private:
+    enum class KIND
+    {
+        COMMIT,
+        UNDO,
+        REDO,
+        SNAPSHOT
+    };
+
+    struct RECORD
+    {
+        KIND                                             kind = KIND::COMMIT;
+        SEQ                                              seq = 0;
+        SEQ                                              ref = 0;
+        double                                           ts = 0.0;
+        std::string                                      label;
+        std::vector<EDIT_JOURNAL_CHANGE>                 changes;
+        std::vector<std::pair<std::string, std::string>> files;
+    };
+
+    SEQ  enqueue( std::unique_ptr<RECORD> aRecord );
+    void writerLoop();
+    bool write( const RECORD& aRecord );
+    bool sameAsLastSnapshot( const RECORD& aRecord );
+    bool initSchema();
+    bool prepareStatements();
+    void finalizeStatements();
+
+    const char* editorName() const { return m_editor == EDITOR::PCB ? "pcb" : "sch"; }
+
+private:
+    EDITOR   m_editor;
+    wxString m_path;
+    sqlite3* m_db = nullptr;
+
+    sqlite3_stmt* m_insertEvent = nullptr;
+    sqlite3_stmt* m_insertChange = nullptr;
+    sqlite3_stmt* m_insertSnapshot = nullptr;
+
+    mutable std::mutex                  m_mutex;
+    std::condition_variable             m_wake;
+    std::condition_variable             m_drained;
+    std::deque<std::unique_ptr<RECORD>> m_queue;
+    bool                                m_stop = false;
+    bool                                m_writing = false;
+    bool                                m_backlogWarned = false;
+    SEQ                                 m_nextSeq = 1;
+    std::unordered_map<SEQ, int64_t>    m_seqToId;
+    std::thread                         m_writer;
+};

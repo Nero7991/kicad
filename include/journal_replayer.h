@@ -1,0 +1,147 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 3
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, you may find one here:
+ * http://www.gnu.org/licenses/gpl-3.0.html
+ * or you may search the http://www.gnu.org website for the version 3 license,
+ * or you may write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ */
+
+#pragma once
+
+#include <map>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <wx/string.h>
+
+#include <edit_journal.h>
+
+struct sqlite3;
+
+
+/// Project files by path relative to the project, as stored in snapshots.
+using JOURNAL_FILES = std::vector<std::pair<std::string, std::string>>;
+
+
+struct JOURNAL_EVENT
+{
+    int64_t     id = 0;
+    double      ts = 0.0;
+    std::string kind; ///< "commit" | "undo" | "redo" | "snapshot"
+    std::string label;
+    int64_t     ref = 0; ///< for undo/redo: the commit event id
+};
+
+
+/// The state one item must take: absent means the item must not exist.
+struct JOURNAL_ITEM_STATE
+{
+    std::string                sheet;
+    std::string                kiid;
+    std::optional<std::string> state;
+};
+
+
+/**
+ * Editor-specific model that the replayer drives.  Implementations own a private copy of the
+ * design and edit it directly, never through COMMIT, so replay is never journaled.
+ */
+class JOURNAL_APPLIER
+{
+public:
+    virtual ~JOURNAL_APPLIER() = default;
+
+    /// Replace the whole model with the content of a snapshot or keyframe.
+    virtual bool LoadState( const JOURNAL_FILES& aFiles ) = 0;
+
+    /// Serialize the whole model (used for in-memory keyframes).
+    virtual JOURNAL_FILES SaveState() = 0;
+
+    /// Put each item into the given state: replace, add or remove it by KIID.
+    virtual bool Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates ) = 0;
+};
+
+
+/**
+ * Reads an edit journal and rebuilds the design at any of its events for one editor.
+ *
+ * Position i means "the design as it was right after event i".  Undo and redo events are
+ * resolved to the commit they reference, so they need no stored state of their own.  Seeking
+ * restores the nearest snapshot or keyframe at or before the target and applies forward.
+ */
+class JOURNAL_REPLAYER
+{
+public:
+    static constexpr int KEYFRAME_INTERVAL = 250;
+
+    explicit JOURNAL_REPLAYER( EDIT_JOURNAL::EDITOR aEditor );
+    ~JOURNAL_REPLAYER();
+
+    bool Open( const wxString& aPath, wxString* aError = nullptr );
+    void Close();
+
+    /// The applier is not owned.  Setting one resets the position.
+    void SetApplier( JOURNAL_APPLIER* aApplier );
+
+    const std::vector<JOURNAL_EVENT>& GetEvents() const { return m_events; }
+
+    /// @return -1 before the first event has been applied.
+    int GetPosition() const { return m_position; }
+
+    /// Rebuild the design as it was right after event aIndex.
+    bool SeekTo( int aIndex );
+
+    /// The item states event aIndex produces, with undo/redo resolved.
+    std::vector<JOURNAL_ITEM_STATE> StatesForEvent( int aIndex );
+
+    /// @return the snapshot files stored with event aIndex (empty if not a snapshot).
+    JOURNAL_FILES SnapshotFiles( int aIndex );
+
+    /// @return the event index for a database id, or -1.
+    int IndexOfEventId( int64_t aId ) const;
+
+    /// One line per event for listings: id, local time, kind, label and the referenced commit.
+    static wxString DescribeEvent( const JOURNAL_EVENT& aEvent );
+
+    void ClearKeyframes() { m_keyframes.clear(); }
+
+private:
+    struct CHANGE
+    {
+        std::string                sheet;
+        std::string                kiid;
+        std::string                change;
+        std::optional<std::string> before;
+        std::optional<std::string> after;
+    };
+
+    std::vector<CHANGE> loadChanges( int64_t aEventId );
+    bool                applyEvent( int aIndex );
+
+private:
+    EDIT_JOURNAL::EDITOR             m_editor;
+    sqlite3*                         m_db = nullptr;
+    JOURNAL_APPLIER*                 m_applier = nullptr;
+    std::vector<JOURNAL_EVENT>       m_events;
+    std::unordered_map<int64_t, int> m_indexById;
+    std::map<int, JOURNAL_FILES>     m_keyframes;
+    int                              m_position = -1;
+    int                              m_lastAnchor = -1;
+};

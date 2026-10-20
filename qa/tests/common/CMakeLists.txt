@@ -44,6 +44,7 @@ set( QA_COMMON_SRCS
     test_collector.cpp
     test_color4d.cpp
     test_commit.cpp
+    test_edit_journal.cpp
     test_coroutine.cpp
     test_design_block_io.cpp
     test_dialog_shim.cpp

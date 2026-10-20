@@ -227,7 +227,8 @@ static bool isRestoreProtectedEntry( const wxString& aName )
 {
     return aName == wxS( ".history" ) || aName == wxS( ".git" ) || aName == wxS( "_restore_backup" )
            || aName.StartsWith( wxS( "_restore_backup_" ) ) || aName == wxS( "_restore_temp" )
-           || aName == wxS( "_restore_discard" ) || aName.EndsWith( PROJECT_BACKUPS_DIR_SUFFIX );
+           || aName == wxS( "_restore_discard" ) || aName.EndsWith( PROJECT_BACKUPS_DIR_SUFFIX )
+           || aName.Contains( wxS( ".kicad_journal" ) );
 }
 
 LOCAL_HISTORY::LOCAL_HISTORY()
@@ -1217,6 +1218,10 @@ static bool isKiCadProjectFile( const wxFileName& aFile )
 
     if( name == wxS( "sym-lib-table" ) || name == wxS( "fp-lib-table" ) )
         return true;
+
+    // The edit journal (and its SQLite -wal/-shm files) is a log, not project content.
+    if( aFile.GetExt().StartsWith( wxS( "kicad_journal" ) ) )
+        return false;
 
     return aFile.GetExt().StartsWith( wxS( "kicad_" ) );
 }

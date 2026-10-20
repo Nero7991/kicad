@@ -471,6 +471,9 @@ COMMON_SETTINGS::COMMON_SETTINGS() :
     m_params.emplace_back( new PARAM<int>( "git.updatInterval",
             &m_Git.updatInterval, 5 ) );
 
+    m_params.emplace_back( new PARAM<bool>( "edit_journal.enabled",
+            &m_EditJournal.enabled, false ) );
+
     m_params.emplace_back( new PARAM<wxString>( "api.interpreter_path",
             &m_Api.python_interpreter, wxS( "" ) ) );
 
