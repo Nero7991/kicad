@@ -398,6 +398,8 @@ set( EESCHEMA_SRCS
     sch_bus_entry.cpp
     sch_collectors.cpp
     sch_commit.cpp
+    sch_edit_journal.cpp
+    sch_journal_applier.cpp
     sch_connection.cpp
     sch_draw_panel.cpp
     sch_edit_frame.cpp

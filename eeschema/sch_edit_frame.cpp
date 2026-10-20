@@ -60,6 +60,7 @@
 #include <project/net_settings.h>
 #include <python_scripting.h>
 #include <sch_edit_frame.h>
+#include <sch_edit_journal.h>
 #include <symbol_chooser_frame.h>
 #include <sch_painter.h>
 #include <sch_marker.h>
@@ -593,6 +594,8 @@ void SCH_EDIT_FRAME::OnCrossProbeFlashTimer( wxTimerEvent& aEvent )
 
 SCH_EDIT_FRAME::~SCH_EDIT_FRAME()
 {
+    SCH_EDIT_JOURNAL::OnFrameClosed( this );
+
     // Ensure that teardowns without doCloseWindow are fully unregistered
     if( m_schematic )
         Kiway().LocalHistory().UnregisterSaver( m_schematic );

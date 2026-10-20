@@ -33,6 +33,7 @@
 
 #include <view/view.h>
 #include <sch_commit.h>
+#include <sch_edit_journal.h>
 #include <connection_graph.h>
 
 #include <functional>
@@ -465,6 +466,8 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
                             connectivityCleanUp == LOCAL_CLEANUP ? wxS( "local" ) : wxS( "global" ) );
                 frame->RecalculateConnections( this, connectivityCleanUp );
             }
+
+            SCH_EDIT_JOURNAL::OnCommitPushed( frame, aMessage, undoList.GetCount() > 0 );
         }
     }
 

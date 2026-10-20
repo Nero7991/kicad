@@ -57,6 +57,7 @@
 #include <richio.h>
 #include <sch_design_block_pane.h>
 #include <sch_edit_frame.h>
+#include <sch_edit_journal.h>
 #include <sch_io/kicad_sexpr/sch_io_kicad_sexpr.h>
 #include <sch_bitmap.h>
 #include <sch_group.h>
@@ -1602,6 +1603,8 @@ int SCH_EDITOR_CONTROL::Undo( const TOOL_EVENT& aEvent )
 
     wxCHECK( undo_list, 0 );
 
+    SCH_EDIT_JOURNAL::OnUndoRedo( m_frame, undo_list, false );
+
     m_frame->PutDataInPreviousState( undo_list );
 
     // Now push the old command to the RedoList
@@ -1631,6 +1634,8 @@ int SCH_EDITOR_CONTROL::Redo( const TOOL_EVENT& aEvent )
     PICKED_ITEMS_LIST* list = m_frame->PopCommandFromRedoList();
 
     wxCHECK( list, 0 );
+
+    SCH_EDIT_JOURNAL::OnUndoRedo( m_frame, list, true );
 
     /* Redo the command: */
     m_frame->PutDataInPreviousState( list );
