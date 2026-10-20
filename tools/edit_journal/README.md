@@ -1,0 +1,101 @@
+# KiCad Edit Journal
+
+This fork of KiCad 10.0.7 records every edit made in the board and schematic editors to a
+per-project SQLite journal, and can replay that journal step by step, export a design at any
+past event, or render the editing history to a video.
+
+Branch: `edit-journal` (based on tag `10.0.7`). Implementation notes and corrections to the
+design doc are in [NOTES.md](NOTES.md).
+
+## Building
+
+The build runs inside an Ubuntu 24.04 container, so the host only needs Docker.
+
+    docker build -t kicad-ej-build -f tools/edit_journal/build.Dockerfile tools/edit_journal
+    mkdir -p build/docker
+    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD/build/docker kicad-ej-build \
+        cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKICAD_BUILD_QA_TESTS=ON \
+              -DKICAD_SCRIPTING_WXPYTHON=OFF -DKICAD_USE_EGL=OFF \
+              -DKICAD_SIGNAL_INTEGRITY=OFF ../..
+    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD kicad-ej-build \
+        ninja -C build/docker kicad kicad-cli pcbnew eeschema resources/images.tar.gz
+
+The only new dependency is SQLite 3 (`libsqlite3-dev`). Video export needs `ffmpeg` on the
+PATH at run time; without it a PNG sequence is written instead.
+
+To run from the build directory, set `KICAD_RUN_FROM_BUILD_DIR=1`.
+
+## Recording
+
+Recording is off by default. Turn it on in either of these ways:
+
+- set `"edit_journal": { "enabled": true }` in `kicad_common.json`, or
+- start KiCad with `KICAD_EDIT_JOURNAL=1` in the environment.
+
+While enabled, the board and schematic editors write `<project>.kicad_journal` next to the
+`.kicad_pro`. Each journal holds:
+
+- one event per commit, with the before and after state of every changed item,
+- undo and redo events that point to the commit they reverse or reapply,
+- a full snapshot of the design when it is opened and each time it is saved.
+
+Writes happen on a background thread, one transaction per event, so the editor is not slowed
+down and a crash loses at most the event being written. The journal is not copied into the
+project's local history (`.history`).
+
+## Replaying in the editor
+
+In the board or schematic editor, choose **File > Replay Edit History...**. The item is
+enabled once the project has a journal.
+
+The replay window works on a private copy of the design; the open document is never changed.
+
+- The step buttons, the slider and the event list move through the history. The items that
+  changed in the current event are briefly highlighted.
+- Play replays at the selected speed (1 to 30 events per second) or at the recorded pace, with
+  idle gaps capped at 2 seconds.
+- **Export Video** writes an MP4 of the whole history or up to the current event. Choose
+  **Canvas** to record what the window shows (zoom, layer visibility, colors) or **Offscreen**
+  for a fixed full-design view rendered at the requested size.
+
+## Command line
+
+    kicad-cli pcb replay --list project.kicad_journal
+    kicad-cli pcb replay --to-event 120 -o board_at_120.kicad_pcb project.kicad_journal
+    kicad-cli pcb replay --video history.mp4 --size 1920x1080 --events-per-second 10 \
+        --overlay project.kicad_journal
+
+    kicad-cli sch replay --list project.kicad_journal
+    kicad-cli sch replay --to-event 40 -o schematic_at_40/ project.kicad_journal
+    kicad-cli sch replay --video sheet.mp4 --sheet power.kicad_sch project.kicad_journal
+
+| Option | Meaning |
+|---|---|
+| `--list` | Print the events (id, time, kind, label) and exit |
+| `--to-event ID` | Stop at this event id; default is the last event |
+| `-o PATH` | Write the design at that event (a board file, or a directory of sheet files) |
+| `--video PATH` | Write a video of the replay |
+| `--fps N` | Video frame rate, default 30 |
+| `--size WxH` | Video size, default 1920x1080 (rounded to even numbers) |
+| `--events-per-second N` | Playback speed, default 10 |
+| `--real-time` | Use the recorded timing instead, idle gaps capped at 2 s |
+| `--overlay` | Draw the event label, time and counter on each frame |
+| `--no-refill` | Board only: skip zone refill (faster) |
+| `--sheet FILE` | Schematic only: sheet file to render, `/` for the root sheet |
+
+## Limitations
+
+- Changes that bypass the commit system (board setup and net class edits stored in the project
+  file, and commits made with "skip undo") are only captured by the next save snapshot.
+- Zones are refilled during replay. The refilled polygons can differ slightly from fills
+  stored in an older file even when the outlines are identical.
+- Schematic videos show one sheet at a time.
+- Canvas capture requires the OpenGL canvas.
+
+## Tests
+
+    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD -e KICAD_RUN_FROM_BUILD_DIR=1 \
+        kicad-ej-build bash -c "ninja -C build/docker qa_common qa_pcbnew qa_eeschema && \
+        build/docker/qa/tests/common/qa_common --run_test='EditJournal*' && \
+        build/docker/qa/tests/pcbnew/qa_pcbnew --run_test='PcbEditJournal*' && \
+        build/docker/qa/tests/eeschema/qa_eeschema --run_test='SchEditJournal*'"
