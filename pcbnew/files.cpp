@@ -32,6 +32,7 @@
 #include <gestfich.h>
 #include <local_history.h>
 #include <pcb_edit_frame.h>
+#include <pcb_edit_journal.h>
 #include <board_design_settings.h>
 #include <board_loader.h>
 #include <board_tables/generated_table_refresh.h>
@@ -1064,6 +1065,8 @@ bool PCB_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
 
     UpdateWorkspacePill();
     ShowTeamLibraryNotice( this, Prj() );
+    PCB_EDIT_JOURNAL::OnBoardLoaded( this );
+
     return true;
 }
 
@@ -1229,6 +1232,7 @@ bool PCB_EDIT_FRAME::SavePcbFile( const wxString& aFileName, bool addToHistory,
 
     MDW_CLIENT::Get().NoteSaved( Prj(), logicalPath );
     RefreshGitCommitPane();
+    PCB_EDIT_JOURNAL::OnBoardSaved( this, pcbFileName.GetFullPath() );
 
     return true;
 }

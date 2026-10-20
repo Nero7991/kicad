@@ -48,6 +48,7 @@ set( QA_PCBNEW_SRCS
     test_board_downgrade.cpp
     test_downgrade_oracle.cpp
     test_text_var_reactive.cpp
+    test_pcb_edit_journal.cpp
     test_clipboard_group.cpp
     test_board_statistics.cpp
     test_cam_backdrill.cpp

@@ -501,6 +501,7 @@ set( PCBNEW_CLASS_SRCS
     tracks_cleaner.cpp
     undo_group_state.cpp
     undo_redo.cpp
+    pcb_journal_applier.cpp
     zone_settings_bag.cpp
     edit_zone_helpers.cpp
 

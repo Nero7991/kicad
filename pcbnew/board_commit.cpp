@@ -36,6 +36,7 @@
 #include <tools/zone_filler_tool.h>
 #include <view/view.h>
 #include <board_commit.h>
+#include <pcb_edit_journal.h>
 #include <tools/pcb_tool_base.h>
 #include <tools/pcb_actions.h>
 #include <connectivity/connectivity_data.h>
@@ -858,6 +859,8 @@ void BOARD_COMMIT::Push( const wxString& aMessage, int aCommitFlags )
                 frame->AppendCopyToUndoList( undoList, UNDO_REDO::UNSPECIFIED );
             else
                 frame->SaveCopyInUndoList( undoList, UNDO_REDO::UNSPECIFIED );
+
+            PCB_EDIT_JOURNAL::OnCommitPushed( frame, undoList, aMessage, aCommitFlags );
         }
     }
 
