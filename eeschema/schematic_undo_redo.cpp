@@ -21,6 +21,7 @@
 #include <sch_actions.h>
 #include <advanced_config.h>
 #include <sch_edit_frame.h>
+#include <sch_edit_journal.h>
 #include <tool/tool_manager.h>
 #include <schematic.h>
 #include <sch_bus_entry.h>
@@ -598,6 +599,7 @@ void SCH_EDIT_FRAME::RollbackSchematicFromUndo()
 
     if( undo )
     {
+        SCH_EDIT_JOURNAL::OnUndoRedo( this, undo, false );
         PutDataInPreviousState( undo );
         undo->ClearListAndDeleteItems( []( EDA_ITEM* aItem )
                                        {

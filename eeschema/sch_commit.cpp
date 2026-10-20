@@ -35,6 +35,7 @@
 
 #include <view/view.h>
 #include <sch_commit.h>
+#include <sch_edit_journal.h>
 #include <connection_graph.h>
 
 #include <functional>
@@ -577,6 +578,9 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
 
     if( !( aCommitFlags & SKIP_UNDO ) && frame && undoList.GetCount() > 0 )
         frame->SaveCopyInUndoList( undoList, UNDO_REDO::UNSPECIFIED, false );
+
+    if( !( aCommitFlags & SKIP_UNDO ) && frame )
+        SCH_EDIT_JOURNAL::OnCommitPushed( frame, aMessage, undoList.GetCount() > 0 );
 
     cleanupRemovedItems.clear();
 

@@ -62,6 +62,7 @@
 #include <project/net_settings.h>
 #include <sch_edit_frame.h>
 #include <eeschema_helpers.h>
+#include <sch_edit_journal.h>
 #include <symbol_chooser_frame.h>
 #include <sch_painter.h>
 #include <sch_marker.h>
@@ -633,6 +634,7 @@ SCH_EDIT_FRAME::~SCH_EDIT_FRAME()
     m_crossProbeFlashTimer.Stop();
 
     m_connectivitySubscription.Reset();
+    SCH_EDIT_JOURNAL::OnFrameClosed( this );
 
     // Ensure that teardowns without doCloseWindow are fully unregistered
     if( m_schematic )

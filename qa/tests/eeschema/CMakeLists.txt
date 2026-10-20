@@ -54,6 +54,7 @@ set( QA_EESCHEMA_SRCS
     test_diff_canvas_context.cpp
     test_mathplot_layers.cpp
     test_smith_chart_math.cpp
+    test_sch_edit_journal.cpp
 
     # Shared between programs, but dependent on the BIU
     ${CMAKE_SOURCE_DIR}/qa/tests/common/test_format_units.cpp

@@ -59,6 +59,7 @@
 #include <sch_bus_entry.h>
 #include <sch_commit.h>
 #include <sch_edit_frame.h>
+#include <sch_edit_journal.h>
 #include <sch_draw_panel.h>
 #include <sch_io/kicad_legacy/sch_io_kicad_legacy.h>
 #include <sch_file_versions.h>
@@ -923,6 +924,8 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     RefreshGitCommitPane();
 
     ShowTeamLibraryNotice( this, Prj() );
+    SCH_EDIT_JOURNAL::OnSchematicLoaded( this );
+
     return true;
 }
 
@@ -1720,6 +1723,9 @@ bool SCH_EDIT_FRAME::SaveProject( bool aSaveAs )
 
     if( success )
         RefreshGitCommitPane();
+
+    if( success && !saveCopy )
+        SCH_EDIT_JOURNAL::OnSchematicSaved( this );
 
     return success;
 }
