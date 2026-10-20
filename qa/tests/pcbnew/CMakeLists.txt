@@ -42,6 +42,7 @@ set( QA_PCBNEW_SRCS
     test_board_item_index.cpp
     test_board_item.cpp
     test_board_commit.cpp
+    test_pcb_edit_journal.cpp
     test_clipboard_group.cpp
     test_board_statistics.cpp
     test_cam_backdrill.cpp

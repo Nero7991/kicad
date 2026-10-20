@@ -36,6 +36,7 @@
 #include <gestfich.h>
 #include <local_history.h>
 #include <pcb_edit_frame.h>
+#include <pcb_edit_journal.h>
 #include <board_design_settings.h>
 #include <3d_viewer/eda_3d_viewer_frame.h>
 #include <footprint_import_reconciler.h>
@@ -963,6 +964,8 @@ bool PCB_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     if( KISTATUSBAR* statusBar = dynamic_cast<KISTATUSBAR*>( GetStatusBar() ) )
         statusBar->AddWarningMessages( "load", loadReporter.GetMessages() );
 
+    PCB_EDIT_JOURNAL::OnBoardLoaded( this );
+
     return true;
 }
 
@@ -1102,6 +1105,9 @@ bool PCB_EDIT_FRAME::SavePcbFile( const wxString& aFileName, bool addToHistory,
 
     m_autoSavePending = false;
     m_autoSaveRequired = false;
+
+    PCB_EDIT_JOURNAL::OnBoardSaved( this, pcbFileName.GetFullPath() );
+
     return true;
 }
 

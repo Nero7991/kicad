@@ -46,6 +46,7 @@ using namespace std::placeholders;
 #include <tools/pcb_control.h>
 #include <tools/board_editor_control.h>
 #include <board_commit.h>
+#include <pcb_edit_journal.h>
 #include <drawing_sheet/ds_proxy_undo_item.h>
 #include <wx/msgdlg.h>
 #include <pcb_board_outline.h>
@@ -236,6 +237,8 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromUndoList( wxCommandEvent& aEvent )
     // Get the old list
     PICKED_ITEMS_LIST* list = PopCommandFromUndoList();
 
+    PCB_EDIT_JOURNAL::OnUndoRedo( this, list, false );
+
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
 
     // Undo the command
@@ -273,6 +276,8 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromRedoList( wxCommandEvent& aEvent )
 
     // Get the old list
     PICKED_ITEMS_LIST* list = PopCommandFromRedoList();
+
+    PCB_EDIT_JOURNAL::OnUndoRedo( this, list, true );
 
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
 
@@ -759,6 +764,7 @@ void PCB_BASE_EDIT_FRAME::ClearListAndDeleteItems( PICKED_ITEMS_LIST* aList )
 void PCB_BASE_EDIT_FRAME::RollbackFromUndo()
 {
     PICKED_ITEMS_LIST* undo = PopCommandFromUndoList();
+    PCB_EDIT_JOURNAL::OnUndoRedo( this, undo, false );
     PutDataInPreviousState( undo );
     ClearListAndDeleteItems( undo );
     delete undo;
