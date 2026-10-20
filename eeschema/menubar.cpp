@@ -24,6 +24,7 @@
  * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
  */
 
+#include <sch_replay_frame.h>
 #include <bitmaps.h>
 #include <file_history.h>
 #include <kiface_base.h>
@@ -95,6 +96,7 @@ void SCH_EDIT_FRAME::doReCreateMenuBar()
     fileMenu->Add( ACTIONS::revert );
 
     fileMenu->AppendSeparator();
+    SCH_REPLAY_FRAME::AddMenuItem( fileMenu, this );
 
     // Import submenu
     ACTION_MENU* submenuImport = new ACTION_MENU( false, selTool );
