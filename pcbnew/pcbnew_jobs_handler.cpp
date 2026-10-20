@@ -87,6 +87,7 @@
 #include <downgrade/board_downgrade.h>
 #include <downgrade_scan.h>
 #include <downgrade_copy.h>
+#include <pcb_replay_job.h>
 #include <eda_units.h>
 #include <footprint_library_adapter.h>
 #include <lset.h>
@@ -218,6 +219,15 @@ PCBNEW_JOBS_HANDLER::PCBNEW_JOBS_HANDLER( KIWAY* aKiway ) :
                   return dlg.ShowModal() == wxID_OK;
               } );
     Register( "upgrade", std::bind( &PCBNEW_JOBS_HANDLER::JobUpgrade, this, std::placeholders::_1 ),
+              []( JOB* job, wxWindow* aParent ) -> bool
+              {
+                  return true;
+              } );
+    Register( "pcb_replay",
+              [this]( JOB* job )
+              {
+                  return RunPcbReplayJob( job, m_reporter );
+              },
               []( JOB* job, wxWindow* aParent ) -> bool
               {
                   return true;

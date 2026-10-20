@@ -142,6 +142,7 @@ set( KICOMMON_SRCS
     jobs/job_dispatcher.cpp
     jobs/job_registry.cpp
     jobs/jobs_output.cpp
+    jobs/job_replay.cpp
     jobs/jobs_output_archive.cpp
     jobs/jobs_output_folder.cpp
     jobs/job_export_bom.cpp

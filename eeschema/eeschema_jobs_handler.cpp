@@ -48,6 +48,7 @@
 #include <set>
 #include <wx/ffile.h>
 #include <jobs/job_import_utils.h>
+#include <sch_replay_job.h>
 #include <jobs/job_sym_export_svg.h>
 #include <jobs/job_sym_upgrade.h>
 #include <jobs/job_sym_downgrade.h>
@@ -207,6 +208,15 @@ EESCHEMA_JOBS_HANDLER::EESCHEMA_JOBS_HANDLER( KIWAY* aKiway ) :
                   return dlg.ShowModal() == wxID_OK;
               } );
     Register( "upgrade", std::bind( &EESCHEMA_JOBS_HANDLER::JobUpgrade, this, std::placeholders::_1 ),
+              []( JOB* job, wxWindow* aParent ) -> bool
+              {
+                  return true;
+              } );
+    Register( "sch_replay",
+              [this]( JOB* job )
+              {
+                  return RunSchReplayJob( job, m_reporter );
+              },
               []( JOB* job, wxWindow* aParent ) -> bool
               {
                   return true;
