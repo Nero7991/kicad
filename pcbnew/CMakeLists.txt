@@ -502,6 +502,7 @@ set( PCBNEW_CLASS_SRCS
     undo_group_state.cpp
     undo_redo.cpp
     pcb_journal_applier.cpp
+    pcb_replay_renderer.cpp
     zone_settings_bag.cpp
     edit_zone_helpers.cpp
 

@@ -503,6 +503,7 @@ set( EESCHEMA_SRCS
     sch_commit.cpp
     sch_edit_journal.cpp
     sch_journal_applier.cpp
+    sch_replay_renderer.cpp
     sch_connection.cpp
     sch_draw_panel.cpp
     sch_edit_frame.cpp
