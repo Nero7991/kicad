@@ -505,6 +505,7 @@ set( EESCHEMA_SRCS
     sch_journal_applier.cpp
     sch_replay_job.cpp
     sch_replay_renderer.cpp
+    sch_replay_frame.cpp
     sch_connection.cpp
     sch_draw_panel.cpp
     sch_edit_frame.cpp

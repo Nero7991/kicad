@@ -20,6 +20,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include <pcb_replay_frame.h>
 #include <advanced_config.h>
 #include <bitmaps.h>
 #include <file_history.h>
@@ -111,6 +112,7 @@ void PCB_EDIT_FRAME::doReCreateMenuBar()
 
     fileMenu->AppendSeparator();
     fileMenu->Add( PCB_ACTIONS::rescueAutosave );
+    PCB_REPLAY_FRAME::AddMenuItem( fileMenu, this );
 
     // Import submenu
     ACTION_MENU* submenuImport = new ACTION_MENU( false, selTool );

@@ -1078,6 +1078,7 @@ set( COMMON_SRCS
     edit_journal.cpp
     journal_replayer.cpp
     journal_video.cpp
+    journal_replay_frame.cpp
     gal_display_options_common.cpp
     gr_text.cpp
     eda_base_frame.cpp

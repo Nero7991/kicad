@@ -504,6 +504,7 @@ set( PCBNEW_CLASS_SRCS
     pcb_journal_applier.cpp
     pcb_replay_renderer.cpp
     pcb_replay_job.cpp
+    pcb_replay_frame.cpp
     zone_settings_bag.cpp
     edit_zone_helpers.cpp
 
