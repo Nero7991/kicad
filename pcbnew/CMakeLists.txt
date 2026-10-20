@@ -443,6 +443,7 @@ set( PCBNEW_CLASS_SRCS
     zone_filler.cpp
     pcb_journal_applier.cpp
     pcb_replay_renderer.cpp
+    pcb_replay_job.cpp
     zone_settings_bag.cpp
     edit_zone_helpers.cpp
 

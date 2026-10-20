@@ -31,6 +31,7 @@
 #include <jobs/job_export_sch_plot.h>
 #include <jobs/job_sch_erc.h>
 #include <jobs/job_sch_upgrade.h>
+#include <sch_replay_job.h>
 #include <jobs/job_sym_export_svg.h>
 #include <jobs/job_sym_upgrade.h>
 #include <schematic.h>
@@ -165,6 +166,15 @@ EESCHEMA_JOBS_HANDLER::EESCHEMA_JOBS_HANDLER( KIWAY* aKiway ) :
                   return dlg.ShowModal() == wxID_OK;
               } );
     Register( "upgrade", std::bind( &EESCHEMA_JOBS_HANDLER::JobUpgrade, this, std::placeholders::_1 ),
+              []( JOB* job, wxWindow* aParent ) -> bool
+              {
+                  return true;
+              } );
+    Register( "sch_replay",
+              [this]( JOB* job )
+              {
+                  return RunSchReplayJob( job, m_reporter );
+              },
               []( JOB* job, wxWindow* aParent ) -> bool
               {
                   return true;

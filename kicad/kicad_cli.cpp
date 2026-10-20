@@ -77,6 +77,7 @@
 #include "cli/command_sch_export_netlist.h"
 #include "cli/command_sch_export_plot.h"
 #include "cli/command_pcb_upgrade.h"
+#include "cli/command_replay.h"
 #include "cli/command_pcb_import.h"
 #include "cli/command_fp.h"
 #include "cli/command_fp_export.h"
@@ -130,6 +131,8 @@ static CLI::PCB_COMMAND                  pcbCmd{};
 static CLI::PCB_DRC_COMMAND              pcbDrcCmd{};
 static CLI::PCB_RENDER_COMMAND           pcbRenderCmd{};
 static CLI::PCB_UPGRADE_COMMAND          pcbUpgradeCmd{};
+static CLI::REPLAY_COMMAND               pcbReplayCmd{ true };
+static CLI::REPLAY_COMMAND               schReplayCmd{ false };
 static CLI::PCB_IMPORT_COMMAND           pcbImportCmd{};
 static CLI::PCB_EXPORT_DRILL_COMMAND     exportPcbDrillCmd{};
 static CLI::PCB_EXPORT_DXF_COMMAND       exportPcbDxfCmd{};
@@ -216,6 +219,9 @@ static std::vector<COMMAND_ENTRY> commandStack = {
                 &pcbRenderCmd
             },
             {
+                &pcbReplayCmd
+            },
+            {
                 &exportPcbCmd,
                 {
                     &exportPcbBrepCmd,
@@ -266,6 +272,9 @@ static std::vector<COMMAND_ENTRY> commandStack = {
                     &exportSchPythonBomCmd,
                     &exportSchSvgCmd
                 }
+            },
+            {
+                &schReplayCmd
             },
             {
                 &schUpgradeCmd
