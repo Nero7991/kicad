@@ -23,6 +23,7 @@
 #define _CLASS_UNDOREDO_CONTAINER_H
 
 #include <core/typeinfo.h>
+#include <cstdint>
 #include <eda_item_flags.h>
 #include <functional>
 #include <kiid.h>
@@ -285,9 +286,13 @@ public:
     wxString GetDescription() const                     { return m_description; }
     void SetDescription( const wxString& aDescription ) { m_description = aDescription; }
 
+    /// Edit journal events recorded into this command, oldest first (see edit_journal.h).
+    std::vector<uint64_t>& JournalEvents() { return m_journalEvents; }
+
 private:
     wxString                 m_description;
     std::vector<ITEM_PICKER> m_ItemsList;
+    std::vector<uint64_t>    m_journalEvents;
 };
 
 

@@ -837,6 +837,9 @@ include_directories( SYSTEM ${CAIRO_INCLUDE_DIR} )
 find_package( Pixman 0.30 REQUIRED )
 include_directories( SYSTEM ${PIXMAN_INCLUDE_DIR} )
 
+# SQLite3, required by the edit journal
+find_package( SQLite3 REQUIRED )
+
 # Find libgit2, required
 find_package( libgit2 1.5 REQUIRED )
 

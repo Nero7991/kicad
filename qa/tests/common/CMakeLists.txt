@@ -42,6 +42,7 @@ set( QA_COMMON_SRCS
     test_color4d.cpp
     test_commit.cpp
     test_compatibility_report.cpp
+    test_edit_journal.cpp
     test_coroutine.cpp
     test_filter_kruskal.cpp
     test_database_lib_settings.cpp

@@ -213,6 +213,11 @@ public:
         bool     checkValid;
     };
 
+    struct EDIT_JOURNAL_SETTINGS
+    {
+        bool enabled;
+    };
+
     struct GIT
     {
         std::vector<GIT_REPOSITORY> repositories;
@@ -303,6 +308,7 @@ public:
     BOARD_OPACITY_DEFAULTS m_BoardOpacityDefaults;
     PACKAGE_MANAGER     m_PackageManager;
     GIT                 m_Git;
+    EDIT_JOURNAL_SETTINGS m_EditJournal;
     API                 m_Api;
     WORKSPACE           m_Workspace;
 
