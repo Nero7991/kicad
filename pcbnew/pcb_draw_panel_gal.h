@@ -108,6 +108,9 @@ public:
 
     virtual KIGFX::PCB_VIEW* GetView() const override;
 
+    ///< Apply the board editor's layer drawing order to any view (e.g. an offscreen one).
+    static void SetDefaultLayerOrder( KIGFX::VIEW* aView );
+
 protected:
     ///< Reassign layer order to the initial settings.
     void setDefaultLayerOrder();

@@ -1,0 +1,338 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 3
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, you may find one here:
+ * http://www.gnu.org/licenses/gpl-3.0.html
+ * or you may search the http://www.gnu.org website for the version 3 license,
+ * or you may write to the Free Software Foundation, Inc.,
+ * 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+ */
+
+#include <journal_video.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+
+#include <cairo.h>
+#include <wx/datetime.h>
+#include <wx/filename.h>
+#include <wx/log.h>
+
+#include <journal_replayer.h>
+
+
+JOURNAL_VIDEO_WRITER::~JOURNAL_VIDEO_WRITER()
+{
+    Close();
+}
+
+
+bool JOURNAL_VIDEO_WRITER::FfmpegAvailable()
+{
+    return std::system( "ffmpeg -version > /dev/null 2>&1" ) == 0;
+}
+
+
+bool JOURNAL_VIDEO_WRITER::Open( const wxString& aPath, int aWidth, int aHeight, int aFps, wxString* aMessage )
+{
+    Close();
+
+    m_width = aWidth;
+    m_height = aHeight;
+    m_frames = 0;
+
+    if( FfmpegAvailable() )
+    {
+        // yuv420p, which every player accepts, needs even dimensions; callers round the size.
+        wxString cmd = wxString::Format( wxS( "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 "
+                                              "-s %dx%d -r %d -i - -c:v libx264 -pix_fmt yuv420p "
+                                              "-movflags +faststart \"%s\"" ),
+                                         aWidth, aHeight, aFps, aPath );
+
+        m_pipe = popen( cmd.utf8_str(), "w" );
+
+        if( m_pipe )
+        {
+            if( aMessage )
+                *aMessage = wxString::Format( wxS( "Writing %s" ), aPath );
+
+            return true;
+        }
+    }
+
+    // No ffmpeg: write numbered frames next to the requested file.
+    wxFileName dir( aPath );
+    dir.SetFullName( wxEmptyString );
+    dir.AppendDir( wxFileName( aPath ).GetName() + wxS( "_frames" ) );
+    m_pngDir = dir.GetPath();
+
+    if( !wxFileName::Mkdir( m_pngDir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+        return false;
+
+    if( !wxImage::FindHandler( wxBITMAP_TYPE_PNG ) )
+        wxImage::AddHandler( new wxPNGHandler );
+
+    if( aMessage )
+    {
+        *aMessage = wxString::Format( wxS( "ffmpeg was not found on the PATH; writing a PNG "
+                                           "sequence to %s instead (encode it with: ffmpeg -r %d "
+                                           "-i frame_%%06d.png out.mp4)" ),
+                                      m_pngDir, aFps );
+    }
+
+    return true;
+}
+
+
+bool JOURNAL_VIDEO_WRITER::AddFrame( const wxImage& aImage )
+{
+    wxCHECK( aImage.GetWidth() == m_width && aImage.GetHeight() == m_height, false );
+
+    if( m_pipe )
+    {
+        size_t bytes = (size_t) m_width * m_height * 3;
+
+        if( fwrite( aImage.GetData(), 1, bytes, m_pipe ) != bytes )
+            return false;
+    }
+    else if( !m_pngDir.IsEmpty() )
+    {
+        wxFileName fn( m_pngDir, wxString::Format( wxS( "frame_%06d.png" ), m_frames ) );
+
+        if( !aImage.SaveFile( fn.GetFullPath(), wxBITMAP_TYPE_PNG ) )
+            return false;
+    }
+    else
+    {
+        return false;
+    }
+
+    m_frames++;
+    return true;
+}
+
+
+bool JOURNAL_VIDEO_WRITER::Close()
+{
+    bool ok = true;
+
+    if( m_pipe )
+        ok = pclose( m_pipe ) == 0;
+
+    m_pipe = nullptr;
+    return ok;
+}
+
+
+void DrawJournalOverlay( wxImage& aImage, const wxString& aText )
+{
+    int w = aImage.GetWidth();
+    int h = aImage.GetHeight();
+
+    cairo_surface_t* surface = cairo_image_surface_create( CAIRO_FORMAT_RGB24, w, h );
+    unsigned char*   data = cairo_image_surface_get_data( surface );
+    int              stride = cairo_image_surface_get_stride( surface );
+    unsigned char*   rgb = aImage.GetData();
+
+    cairo_surface_flush( surface );
+
+    for( int y = 0; y < h; ++y )
+    {
+        uint32_t* row = reinterpret_cast<uint32_t*>( data + y * stride );
+
+        for( int x = 0; x < w; ++x, rgb += 3 )
+            row[x] = ( uint32_t( rgb[0] ) << 16 ) | ( uint32_t( rgb[1] ) << 8 ) | rgb[2];
+    }
+
+    cairo_surface_mark_dirty( surface );
+
+    cairo_t* cr = cairo_create( surface );
+    double   fontSize = std::max( 12.0, h / 40.0 );
+    double   pad = fontSize * 0.6;
+    double   barHeight = fontSize + 2 * pad;
+
+    cairo_set_source_rgba( cr, 0, 0, 0, 0.6 );
+    cairo_rectangle( cr, 0, h - barHeight, w, barHeight );
+    cairo_fill( cr );
+
+    cairo_select_font_face( cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL );
+    cairo_set_font_size( cr, fontSize );
+    cairo_set_source_rgb( cr, 1, 1, 1 );
+    cairo_move_to( cr, pad, h - pad - fontSize * 0.15 );
+    cairo_show_text( cr, aText.utf8_str() );
+    cairo_destroy( cr );
+
+    cairo_surface_flush( surface );
+    rgb = aImage.GetData();
+
+    for( int y = 0; y < h; ++y )
+    {
+        const uint32_t* row = reinterpret_cast<const uint32_t*>( data + y * stride );
+
+        for( int x = 0; x < w; ++x, rgb += 3 )
+        {
+            rgb[0] = ( row[x] >> 16 ) & 0xFF;
+            rgb[1] = ( row[x] >> 8 ) & 0xFF;
+            rgb[2] = row[x] & 0xFF;
+        }
+    }
+
+    cairo_surface_destroy( surface );
+}
+
+
+bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSource,
+                         const JOURNAL_VIDEO_OPTIONS& aOptions, const std::function<bool( int, int )>& aProgress,
+                         wxString* aMessage )
+{
+    const std::vector<JOURNAL_EVENT>& events = aReplayer.GetEvents();
+
+    if( events.empty() )
+    {
+        if( aMessage )
+            *aMessage = wxS( "The journal has no events for this editor." );
+
+        return false;
+    }
+
+    int last = (int) events.size() - 1;
+    int from = std::clamp( aOptions.fromIndex, 0, last );
+    int to = aOptions.toIndex < 0 ? last : std::clamp( aOptions.toIndex, from, last );
+    int total = to - from + 1;
+
+    // Pass 1: a fixed camera covering the design at every event in the range.
+    BOX2I framing;
+    bool  haveFraming = false;
+
+    for( int ii = from; ii <= to; ++ii )
+    {
+        aSource.BeforeSeek();
+        aReplayer.SeekTo( ii );
+        BOX2I box = aSource.Extents();
+
+        if( box.GetWidth() > 0 && box.GetHeight() > 0 )
+        {
+            if( haveFraming )
+                framing.Merge( box );
+            else
+                framing = box;
+
+            haveFraming = true;
+        }
+
+        if( aProgress && !aProgress( ii - from, 2 * total ) )
+            return false;
+    }
+
+    if( !haveFraming )
+    {
+        if( aMessage )
+            *aMessage = wxS( "Nothing to draw in the selected range." );
+
+        return false;
+    }
+
+    // 5% margin
+    framing.Inflate( std::max( framing.GetWidth(), framing.GetHeight() ) / 20 );
+
+    JOURNAL_VIDEO_WRITER writer;
+    wxString             note;
+
+    if( !writer.Open( aOptions.path, aOptions.width, aOptions.height, aOptions.fps, &note ) )
+    {
+        if( aMessage )
+            *aMessage = wxString::Format( wxS( "Cannot write %s" ), aOptions.path );
+
+        return false;
+    }
+
+    // Pass 2: render each event once and hold it for its share of time.
+    double carried = 0.0;
+    bool   ok = true;
+
+    for( int ii = from; ii <= to && ok; ++ii )
+    {
+        aSource.BeforeSeek();
+        aReplayer.SeekTo( ii );
+
+        double seconds = 1.0 / std::max( 0.01, aOptions.eventsPerSecond );
+
+        if( aOptions.realTime )
+        {
+            seconds = ii < to ? std::clamp( events[ii + 1].ts - events[ii].ts, 0.0, aOptions.maxGap ) : 1.0;
+        }
+
+        carried += seconds * aOptions.fps;
+        int frames = (int) std::floor( carried );
+
+        // Faster than one event per frame: skip events until a frame is due (the last always
+        // gets one).
+        if( frames == 0 && ii < to )
+            continue;
+
+        frames = std::max( 1, frames );
+        carried = std::max( 0.0, carried - frames );
+
+        std::vector<KIID> changed;
+
+        for( const JOURNAL_ITEM_STATE& state : aReplayer.StatesForEvent( ii ) )
+            changed.emplace_back( wxString::FromUTF8( state.kiid ) );
+
+        wxImage frame = aSource.Render( framing, changed );
+
+        if( !frame.IsOk() )
+        {
+            ok = false;
+            break;
+        }
+
+        if( aOptions.overlay )
+        {
+            const JOURNAL_EVENT& event = events[ii];
+            wxString             label = wxString::FromUTF8( event.label );
+
+            if( event.kind == "undo" || event.kind == "redo" )
+                label = wxString::Format( wxS( "%s: %s" ), event.kind == "undo" ? wxS( "Undo" ) : wxS( "Redo" ),
+                                          label );
+
+            wxString text = wxString::Format( wxS( "%s    %s    %d / %d" ),
+                                              wxDateTime( (time_t) event.ts ).FormatISOCombined( ' ' ), label, ii + 1,
+                                              (int) events.size() );
+
+            DrawJournalOverlay( frame, text );
+        }
+
+        for( int f = 0; f < frames && ok; ++f )
+            ok = writer.AddFrame( frame );
+
+        if( aProgress && !aProgress( total + ii - from, 2 * total ) )
+        {
+            writer.Close();
+            return false;
+        }
+    }
+
+    ok = writer.Close() && ok;
+
+    if( aMessage )
+    {
+        *aMessage = ok ? wxString::Format( wxS( "%s (%d frames)" ), note, writer.GetFrameCount() )
+                       : wxString::Format( wxS( "Video export failed: %s" ), note );
+    }
+
+    return ok;
+}

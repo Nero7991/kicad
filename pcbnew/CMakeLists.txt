@@ -442,6 +442,7 @@ set( PCBNEW_CLASS_SRCS
     undo_redo.cpp
     zone_filler.cpp
     pcb_journal_applier.cpp
+    pcb_replay_renderer.cpp
     zone_settings_bag.cpp
     edit_zone_helpers.cpp
 

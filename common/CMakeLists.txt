@@ -761,6 +761,7 @@ set( COMMON_SRCS
     draw_panel_gal.cpp
     edit_journal.cpp
     journal_replayer.cpp
+    journal_video.cpp
     gal_display_options_common.cpp
     gr_text.cpp
     eda_base_frame.cpp
