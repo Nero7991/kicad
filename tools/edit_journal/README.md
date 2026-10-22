@@ -37,7 +37,16 @@ While enabled, the board and schematic editors write `<project>.kicad_journal` n
 
 - one event per commit, with the before and after state of every changed item,
 - undo and redo events that point to the commit they reverse or reapply,
-- a full snapshot of the design when it is opened and each time it is saved.
+- a snapshot of the design when it is opened and each time it is saved. The first one is a
+  compressed full copy; later ones are stored as compressed differences from the previous
+  snapshot, so a save costs about the size of what changed since the last one. Every 51st
+  snapshot of a file is a full copy again, which keeps rebuilding any version fast. Reopening an
+  unchanged design stores nothing.
+
+On a 1 MB board, the first snapshot takes about 190 KB and each later save a few hundred bytes
+plus the edits themselves, so recording can stay on. Journals written before this change (schema
+1, uncompressed snapshots) are read as they are and upgraded in place the next time an editor
+opens them; an upgraded journal cannot be read by the earlier build.
 
 Writes happen on a background thread, one transaction per event, so the editor is not slowed
 down and a crash loses at most the event being written. If the journal cannot be written (disk

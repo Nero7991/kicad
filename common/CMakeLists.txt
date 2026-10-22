@@ -1077,6 +1077,7 @@ set( COMMON_SRCS
     draw_panel_gal.cpp
     edit_journal.cpp
     journal_replayer.cpp
+    journal_snapshot_codec.cpp
     journal_video.cpp
     journal_replay_frame.cpp
     gal_display_options_common.cpp
@@ -1253,6 +1254,7 @@ add_dependencies( common compoundfilereader )  # used by altium_parser.cpp
 target_link_libraries( common
     libcontext
     SQLite::SQLite3
+    ${ZSTD_LIBRARY}
     kimath
     kinng
     kiplatform

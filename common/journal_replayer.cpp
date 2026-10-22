@@ -22,6 +22,7 @@
  */
 
 #include <journal_replayer.h>
+#include <journal_snapshot_codec.h>
 
 #include <regex>
 
@@ -94,6 +95,7 @@ bool JOURNAL_REPLAYER::Open( const wxString& aPath, wxString* aError )
     }
 
     sqlite3_busy_timeout( m_db, 5000 );
+    m_hasEncoding = JOURNAL_SNAPSHOT_CODEC::HasEncodingColumns( m_db );
 
     STMT stmt( m_db, "SELECT id, ts, kind, label, ref_event FROM events WHERE editor = ? "
                      "ORDER BY id" );
@@ -148,6 +150,8 @@ void JOURNAL_REPLAYER::Close()
     m_keyframes.clear();
     m_keyframeBytes = 0;
     m_emptySnapshots.clear();
+    m_snapshotMemo.clear();
+    m_hasEncoding = false;
     m_position = -1;
     m_lastAnchor = -1;
 }
@@ -227,7 +231,7 @@ JOURNAL_FILES JOURNAL_REPLAYER::SnapshotFiles( int aIndex )
     if( aIndex < 0 || aIndex >= (int) m_events.size() || !m_db )
         return files;
 
-    STMT stmt( m_db, "SELECT file, content FROM snapshots WHERE event_id = ? ORDER BY rowid" );
+    STMT stmt( m_db, "SELECT file FROM snapshots WHERE event_id = ? ORDER BY rowid" );
 
     if( !stmt.m_stmt )
     {
@@ -239,15 +243,31 @@ JOURNAL_FILES JOURNAL_REPLAYER::SnapshotFiles( int aIndex )
 
     int rc;
 
+    std::vector<std::string> names;
+
     while( ( rc = sqlite3_step( stmt.m_stmt ) ) == SQLITE_ROW )
-    {
-        files.emplace_back( columnText( stmt.m_stmt, 0 ).value_or( "" ), columnText( stmt.m_stmt, 1 ).value_or( "" ) );
-    }
+        names.push_back( columnText( stmt.m_stmt, 0 ).value_or( "" ) );
 
     if( rc != SQLITE_DONE )
     {
         m_readError = true;
-        files.clear();
+        return files;
+    }
+
+    // Deltas are resolved against earlier snapshots; a missing or corrupt base fails the read.
+    for( const std::string& name : names )
+    {
+        std::string content;
+
+        if( !JOURNAL_SNAPSHOT_CODEC::ReadFile( m_db, m_hasEncoding, m_events[aIndex].id, name, &content, nullptr,
+                                               &m_snapshotMemo ) )
+        {
+            m_readError = true;
+            files.clear();
+            return files;
+        }
+
+        files.emplace_back( name, std::move( content ) );
     }
 
     return files;
