@@ -101,6 +101,8 @@ bool SCH_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, in
     // ensure the splash screen does not obscure any dialog at startup
     Pgm().HideSplash();
 
+    SCH_EDIT_JOURNAL::OnProjectChanging( this );
+
     // implement the pseudo code from KIWAY_PLAYER.h:
     wxString msg;
 
@@ -1706,6 +1708,7 @@ bool SCH_EDIT_FRAME::importFile( const wxString& aFileName, int aFileType,
         break;
     }
 
+    SCH_EDIT_JOURNAL::OnSchematicLoaded( this );
     return true;
 }
 

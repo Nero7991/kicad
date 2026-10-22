@@ -53,6 +53,10 @@ public:
     virtual void Push( const wxString& aMessage = wxT( "A commit" ), int aCommitFlags = 0 ) override;
 
     virtual void Revert() override;
+
+    /// Edit journal: the staged changes as undo pickers (links are the staged copies; nothing
+    /// is owned by aList).
+    void GetJournalPickers( PICKED_ITEMS_LIST& aList ) const;
     COMMIT& Stage( EDA_ITEM *aItem, CHANGE_TYPE aChangeType, BASE_SCREEN *aScreen = nullptr,
                    RECURSE_MODE aRecurse = RECURSE_MODE::NO_RECURSE ) override;
     COMMIT& Stage( std::vector<EDA_ITEM*> &container, CHANGE_TYPE aChangeType,

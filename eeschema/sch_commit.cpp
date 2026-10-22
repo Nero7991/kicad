@@ -459,15 +459,22 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
             if( undoList.GetCount() > 0 )
                 frame->SaveCopyInUndoList( undoList, UNDO_REDO::UNSPECIFIED, false );
 
+            SCH_EDIT_JOURNAL::OnCommitPushed( frame, aMessage, undoList.GetCount() > 0 );
+
             if( dirtyConnectivity )
             {
                 wxLogTrace( wxS( "CONN_PROFILE" ),
                             wxS( "SCH_COMMIT::pushSchEdit() %s clean up connectivity rebuild." ),
                             connectivityCleanUp == LOCAL_CLEANUP ? wxS( "local" ) : wxS( "global" ) );
-                frame->RecalculateConnections( this, connectivityCleanUp );
+
+                // Cleanup gets its own commit (as on undo) so the edit journal can see it; this
+                // commit's entries are discarded right after the push anyway.
+                SCH_COMMIT cleanupCommit( m_toolMgr );
+                frame->RecalculateConnections( &cleanupCommit, connectivityCleanUp );
+                SCH_EDIT_JOURNAL::OnConnectivityCleanup( frame, cleanupCommit );
             }
 
-            SCH_EDIT_JOURNAL::OnCommitPushed( frame, aMessage, undoList.GetCount() > 0 );
+            SCH_EDIT_JOURNAL::OnEditFinished( frame );
         }
     }
 
@@ -501,6 +508,27 @@ void SCH_COMMIT::Push( const wxString& aMessage, int aCommitFlags )
     }
 
     clear();
+}
+
+
+void SCH_COMMIT::GetJournalPickers( PICKED_ITEMS_LIST& aList ) const
+{
+    for( const COMMIT_LINE& ent : m_entries )
+    {
+        UNDO_REDO status;
+
+        switch( ent.m_type & CHT_TYPE )
+        {
+        case CHT_ADD: status = UNDO_REDO::NEWITEM; break;
+        case CHT_REMOVE: status = UNDO_REDO::DELETED; break;
+        case CHT_MODIFY: status = UNDO_REDO::CHANGED; break;
+        default: continue;
+        }
+
+        ITEM_PICKER picker( ent.m_screen, ent.m_item, status );
+        picker.SetLink( ent.m_copy );
+        aList.PushItem( picker );
+    }
 }
 
 

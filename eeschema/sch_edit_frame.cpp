@@ -1236,6 +1236,9 @@ void SCH_EDIT_FRAME::doCloseWindow()
     if( m_schematic )
         Kiway().LocalHistory().UnregisterSaver( m_schematic );
 
+    // Quitting may end the program before this frame is destroyed.
+    SCH_EDIT_JOURNAL::OnFrameClosed( this );
+
     SCH_BASE_FRAME::doCloseWindow();
 
     SCH_SHEET_LIST sheetlist = Schematic().Hierarchy();

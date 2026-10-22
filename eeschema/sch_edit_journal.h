@@ -30,6 +30,7 @@
 
 class PICKED_ITEMS_LIST;
 class SCHEMATIC;
+class SCH_COMMIT;
 class SCH_EDIT_FRAME;
 class SCH_ITEM;
 class SCH_SCREEN;
@@ -43,19 +44,43 @@ class SCH_SCREEN;
 namespace SCH_EDIT_JOURNAL
 {
 /**
- * End of SCH_COMMIT::pushSchEdit, after the undo command was stored and connectivity cleanup
- * appended its own changes to it.
+ * In SCH_COMMIT::pushSchEdit, right after the undo command was stored and before connectivity
+ * cleanup runs.
  * @param aStoredUndo false when the commit produced no undo command.
  */
 void OnCommitPushed( SCH_EDIT_FRAME* aFrame, const wxString& aLabel, bool aStoredUndo );
 
+/**
+ * An undo command is about to be reverted (aIsRedo false) or reapplied (aIsRedo true).
+ * Follow with OnEditFinished() once the schematic was changed.
+ */
 void OnUndoRedo( SCH_EDIT_FRAME* aFrame, PICKED_ITEMS_LIST* aCommand, bool aIsRedo );
+
+/**
+ * Connectivity cleanup (wire merging, junctions) changed the schematic outside the undo
+ * command, after a commit or an undo/redo.  Journaled as its own event.
+ */
+void OnConnectivityCleanup( SCH_EDIT_FRAME* aFrame, const SCH_COMMIT& aCleanup );
+
+/**
+ * A commit or undo/redo is complete.  Logs a snapshot if replay cannot follow it from item
+ * changes alone (sheets created, deleted or relinked; an undo the journal cannot resolve).
+ */
+void OnEditFinished( SCH_EDIT_FRAME* aFrame );
+
+/// The schematic was changed outside the commit system (sheet file rename, hierarchy pane,
+/// page settings, schematic setup): snapshot.
+void OnDesignChanged( SCH_EDIT_FRAME* aFrame, const wxString& aLabel );
 
 void OnSchematicLoaded( SCH_EDIT_FRAME* aFrame );
 
 void OnSchematicSaved( SCH_EDIT_FRAME* aFrame );
 
 void OnFrameClosed( SCH_EDIT_FRAME* aFrame );
+
+/// The editor is about to load another project: close its replay windows first (a replay
+/// holds a private project in the settings manager, which loading a project may unload).
+void OnProjectChanging( SCH_EDIT_FRAME* aFrame );
 
 EDIT_JOURNAL* GetJournal();
 
@@ -64,7 +89,10 @@ EDIT_JOURNAL* GetJournal();
  * @param aScreen the screen holding the item (for symbol library lookups).
  * @return an empty string for items the journal does not record.
  */
-std::string FormatItem( SCH_ITEM* aItem, SCH_SCREEN* aScreen, SCHEMATIC& aSchematic );
+std::string FormatItem( SCH_ITEM* aItem, SCH_SCREEN* aScreen, SCHEMATIC& aSchematic, bool aOwnLibSymbol = false );
+
+/// @param aOwnLibSymbol write a symbol's library definition from its own copy rather than the
+///                      screen's (for pre-edit images: the screen may already hold a new one).
 
 std::vector<EDIT_JOURNAL_CHANGE> BuildChanges( const PICKED_ITEMS_LIST& aList, SCHEMATIC& aSchematic );
 

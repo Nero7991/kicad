@@ -33,6 +33,7 @@
 #include <confirm.h>
 #include <connection_graph.h>
 #include <sch_actions.h>
+#include <sch_edit_journal.h>
 #include <sch_tool_utils.h>
 #include <increment.h>
 #include <algorithm>
@@ -2808,6 +2809,7 @@ void SCH_EDIT_TOOL::EditProperties( EDA_ITEM* aItem )
                 m_frame->OnModify();
                 m_frame->Schematic().RefreshHierarchy();
                 m_frame->UpdateHierarchyNavigator();
+                SCH_EDIT_JOURNAL::OnDesignChanged( m_frame, _( "Edit Sheet Properties" ) );
             }
         }
 

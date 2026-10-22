@@ -31,6 +31,7 @@
 #include <project/project_local_settings.h>
 #include <project/net_settings.h>
 #include <sch_edit_frame.h>
+#include <sch_edit_journal.h>
 #include <settings/color_settings.h>
 #include <sch_painter.h>
 #include <schematic.h>
@@ -136,6 +137,7 @@ void SCH_EDIT_FRAME::ShowSchematicSetupDialog( const wxString& aInitialPage )
         Prj().IncrementTextVarsTicker();
         Prj().IncrementNetclassesTicker();
         Pgm().GetSettingsManager().SaveProject();
+        SCH_EDIT_JOURNAL::OnDesignChanged( this, _( "Schematic Setup" ) );
 
         GetRenderSettings()->SetDefaultPenWidth( Schematic().Settings().m_DefaultLineWidth );
         GetRenderSettings()->m_LabelSizeRatio  = Schematic().Settings().m_LabelSizeRatio;
