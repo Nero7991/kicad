@@ -493,6 +493,7 @@ int SCH_EDITOR_CONTROL::PageSetup( const TOOL_EVENT& aEvent )
         m_frame->GetCanvas()->Refresh();
 
         m_frame->OnModify();
+        SCH_EDIT_JOURNAL::OnDesignChanged( m_frame, _( "Page Settings" ) );
     }
     else
     {
@@ -2008,6 +2009,7 @@ int SCH_EDITOR_CONTROL::Undo( const TOOL_EVENT& aEvent )
     SCH_EDIT_JOURNAL::OnUndoRedo( m_frame, undo_list, false );
 
     m_frame->PutDataInPreviousState( undo_list );
+    SCH_EDIT_JOURNAL::OnEditFinished( m_frame );
 
     // Now push the old command to the RedoList
     undo_list->ReversePickersListOrder();
@@ -2041,6 +2043,7 @@ int SCH_EDITOR_CONTROL::Redo( const TOOL_EVENT& aEvent )
 
     /* Redo the command: */
     m_frame->PutDataInPreviousState( list );
+    SCH_EDIT_JOURNAL::OnEditFinished( m_frame );
 
     /* Put the old list in UndoList */
     list->ReversePickersListOrder();

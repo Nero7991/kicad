@@ -23,7 +23,7 @@
 
 #include <sch_journal_applier.h>
 
-#include <atomic>
+#include <cstdlib>
 #include <map>
 #include <set>
 
@@ -34,11 +34,13 @@
 #include <wx/utils.h>
 
 #include <eeschema_helpers.h>
+#include <ki_exception.h>
 #include <lib_symbol.h>
 #include <pgm_base.h>
 #include <project.h>
 #include <richio.h>
 #include <sch_edit_journal.h>
+#include <sch_group.h>
 #include <sch_io/kicad_sexpr/sch_io_kicad_sexpr.h>
 #include <sch_screen.h>
 #include <sch_sheet.h>
@@ -56,44 +58,117 @@ bool endsWith( const std::string& aText, const std::string& aSuffix )
     return aText.size() >= aSuffix.size()
            && aText.compare( aText.size() - aSuffix.size(), aSuffix.size(), aSuffix ) == 0;
 }
+
+
+/// Sheets outside the project folder are keyed "../x.kicad_sch"; the replayed project sits this
+/// many folders deep in its generation folder so such sheets still land inside the work dir.
+constexpr int PROJECT_DEPTH = 4;
+
+
+/// @return true if aPath is aDir or lies below it.
+bool isInside( const wxString& aPath, const wxString& aDir )
+{
+    wxString dir = aDir;
+
+    if( !dir.EndsWith( wxFileName::GetPathSeparator() ) )
+        dir += wxFileName::GetPathSeparator();
+
+    return aPath == aDir || aPath.StartsWith( dir );
+}
+
+
+/// A fresh private directory (mode 0700 where supported), or empty on failure.
+wxString makePrivateTempDir()
+{
+#ifdef _WIN32
+    for( int attempt = 0; attempt < 100; ++attempt )
+    {
+        wxFileName dir( wxFileName::GetTempDir(), wxEmptyString );
+        dir.AppendDir( wxString::Format( wxS( "kicad_replay_%lu_%08x" ), wxGetProcessId(),
+                                         (unsigned) std::rand() ^ (unsigned) wxGetUTCTimeMillis().GetLo() ) );
+
+        if( !wxFileName::DirExists( dir.GetPath() ) && wxFileName::Mkdir( dir.GetPath() ) )
+            return dir.GetPath();
+    }
+
+    return wxEmptyString;
+#else
+    wxFileName  base( wxFileName::GetTempDir(), wxS( "kicad_replay_XXXXXX" ) );
+    std::string tmpl = base.GetFullPath().ToStdString( wxConvUTF8 );
+
+    if( !mkdtemp( tmpl.data() ) )
+        return wxEmptyString;
+
+    return wxString::FromUTF8( tmpl );
+#endif
+}
 } // namespace
 
 
-SCH_JOURNAL_APPLIER::SCH_JOURNAL_APPLIER()
+SCH_JOURNAL_APPLIER::SCH_JOURNAL_APPLIER() :
+        m_workDir( makePrivateTempDir() )
 {
-    static std::atomic<int> counter{ 0 };
-
-    wxFileName dir( wxFileName::GetTempDir(), wxEmptyString );
-    dir.AppendDir( wxString::Format( wxS( "kicad_replay_%lu_%d" ), wxGetProcessId(), counter++ ) );
-    m_workDir = dir.GetPath();
-    wxFileName::Mkdir( m_workDir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL );
 }
 
 
 SCH_JOURNAL_APPLIER::~SCH_JOURNAL_APPLIER()
 {
-    m_schematic.reset();
+    releaseState();
 
-    if( m_project )
-        Pgm().GetSettingsManager().UnloadProject( m_project, false );
-
-    wxFileName::Rmdir( m_workDir, wxPATH_RMDIR_RECURSIVE );
+    if( !m_workDir.IsEmpty() )
+        wxFileName::Rmdir( m_workDir, wxPATH_RMDIR_RECURSIVE );
 }
 
 
-bool SCH_JOURNAL_APPLIER::writeFiles( const JOURNAL_FILES& aFiles, wxString* aRootFile )
+void SCH_JOURNAL_APPLIER::releaseState()
+{
+    for( auto& [file, screen] : m_detachedScreens )
+        delete screen;
+
+    m_detachedScreens.clear();
+    m_schematic.reset();
+
+    SETTINGS_MANAGER& mgr = Pgm().GetSettingsManager();
+
+    // Only unload our own project, and only if it is still loaded.
+    if( m_project && mgr.GetProject( m_project->GetProjectFullName() ) == m_project && m_project != &mgr.Prj() )
+        mgr.UnloadProject( m_project, false );
+
+    m_project = nullptr;
+
+    if( !m_generationDir.IsEmpty() )
+        wxFileName::Rmdir( m_generationDir, wxPATH_RMDIR_RECURSIVE );
+
+    m_generationDir.clear();
+}
+
+
+bool SCH_JOURNAL_APPLIER::writeFiles( const JOURNAL_FILES& aFiles, const wxString& aProjectDir,
+                                      std::string* aProjectKey, std::string* aProjectContent, wxString* aRootFile )
 {
     wxString    firstSheet;
     std::string projectStem;
 
     for( const auto& [key, content] : aFiles )
     {
-        wxFileName fn( m_workDir + wxFileName::GetPathSeparator() + wxString::FromUTF8( key ), wxPATH_NATIVE );
+        wxString   name = wxString::FromUTF8( key );
+        wxFileName fn( name, wxPATH_UNIX );
+
+        // A sheet stored by absolute path cannot be reproduced without touching that path.
+        if( fn.IsAbsolute( wxPATH_UNIX ) || fn.IsAbsolute( wxPATH_NATIVE ) || name.Contains( wxS( ":" ) ) )
+        {
+            wxLogTrace( traceEditJournal, wxS( "Replay: skipping sheet outside the project: %s" ), name );
+            continue;
+        }
+
+        fn = wxFileName( aProjectDir + wxFileName::GetPathSeparator() + name, wxPATH_NATIVE );
         fn.Normalize( wxPATH_NORM_DOTS | wxPATH_NORM_ABSOLUTE );
 
-        // Snapshot keys are relative to the project; keep everything inside the work dir.
-        if( !fn.GetFullPath().StartsWith( m_workDir ) )
+        if( !isInside( fn.GetFullPath(), m_workDir ) )
+        {
+            wxLogTrace( traceEditJournal, wxS( "Replay: skipping sheet outside the project: %s" ), name );
             continue;
+        }
 
         wxFileName::Mkdir( fn.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL );
 
@@ -107,30 +182,34 @@ bool SCH_JOURNAL_APPLIER::writeFiles( const JOURNAL_FILES& aFiles, wxString* aRo
         // Only the project file at the root counts; sub-sheet folders may hold their own.
         if( topLevel && endsWith( key, "." + FILEEXT::ProjectFileExtension ) )
         {
-            m_projectFileKey = key;
-            m_projectFileContent = content;
+            *aProjectKey = key;
+            *aProjectContent = content;
             projectStem = key.substr( 0, key.size() - FILEEXT::ProjectFileExtension.size() - 1 );
         }
-        else if( firstSheet.IsEmpty() && endsWith( key, "." + FILEEXT::KiCadSchematicFileExtension ) )
+        else if( firstSheet.IsEmpty() && topLevel && endsWith( key, "." + FILEEXT::KiCadSchematicFileExtension ) )
         {
             firstSheet = fn.GetFullPath();
         }
     }
 
     // The loader needs a project file; an empty one gives default settings.
-    if( m_projectFileKey.empty() )
+    if( aProjectKey->empty() )
     {
+        if( firstSheet.IsEmpty() )
+            return false;
+
         wxFileName root( firstSheet );
-        m_projectFileKey = root.GetName().ToStdString( wxConvUTF8 ) + "." + FILEEXT::ProjectFileExtension;
-        m_projectFileContent = "{}\n";
+        *aProjectKey = root.GetName().ToStdString( wxConvUTF8 ) + "." + FILEEXT::ProjectFileExtension;
+        *aProjectContent = "{}\n";
         projectStem = root.GetName().ToStdString( wxConvUTF8 );
 
-        wxFFile file( m_workDir + wxFileName::GetPathSeparator() + wxString::FromUTF8( m_projectFileKey ),
-                      wxS( "wb" ) );
-        file.Write( m_projectFileContent.data(), m_projectFileContent.size() );
+        wxFFile file( aProjectDir + wxFileName::GetPathSeparator() + wxString::FromUTF8( *aProjectKey ), wxS( "wb" ) );
+
+        if( !file.IsOpened() || !file.Write( aProjectContent->data(), aProjectContent->size() ) )
+            return false;
     }
 
-    wxFileName root( m_workDir, wxString::FromUTF8( projectStem ), FILEEXT::KiCadSchematicFileExtension );
+    wxFileName root( aProjectDir, wxString::FromUTF8( projectStem ), FILEEXT::KiCadSchematicFileExtension );
 
     *aRootFile = root.FileExists() ? root.GetFullPath() : firstSheet;
     return !aRootFile->IsEmpty();
@@ -139,24 +218,88 @@ bool SCH_JOURNAL_APPLIER::writeFiles( const JOURNAL_FILES& aFiles, wxString* aRo
 
 bool SCH_JOURNAL_APPLIER::LoadState( const JOURNAL_FILES& aFiles )
 {
-    wxString rootFile;
-
-    if( aFiles.empty() || !writeFiles( aFiles, &rootFile ) )
+    if( aFiles.empty() || m_workDir.IsEmpty() )
         return false;
 
-    m_schematic.reset();
+    // Each load gets its own folder and project, so a failed load leaves the current state
+    // intact, stale sheet files never leak into a later state, and project settings (text
+    // variables, net classes) are reread.
+    wxFileName genDir( m_workDir, wxEmptyString );
+    genDir.AppendDir( wxString::Format( wxS( "g%d" ), m_generation++ ) );
 
-    SCHEMATIC* schematic =
-            EESCHEMA_HELPERS::LoadSchematic( rootFile, SCH_IO_MGR::SCH_KICAD, false, false, m_project, false );
+    for( int ii = 0; ii < PROJECT_DEPTH; ++ii )
+        genDir.AppendDir( wxS( "p" ) );
 
-    if( !schematic )
+    wxString projectDir = genDir.GetPath();
+    wxString generationDir = projectDir.BeforeLast( wxFileName::GetPathSeparator() );
+
+    for( int ii = 1; ii < PROJECT_DEPTH; ++ii )
+        generationDir = generationDir.BeforeLast( wxFileName::GetPathSeparator() );
+
+    auto discard = [&]()
     {
-        wxLogTrace( traceEditJournal, wxS( "Replay: cannot load schematic %s" ), rootFile );
+        wxFileName::Rmdir( generationDir, wxPATH_RMDIR_RECURSIVE );
         return false;
+    };
+
+    if( !wxFileName::Mkdir( projectDir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+        return false;
+
+    std::string projectKey;
+    std::string projectContent;
+    wxString    rootFile;
+
+    if( !writeFiles( aFiles, projectDir, &projectKey, &projectContent, &rootFile ) )
+        return discard();
+
+    SETTINGS_MANAGER& mgr = Pgm().GetSettingsManager();
+    wxString          projectPath = projectDir + wxFileName::GetPathSeparator() + wxString::FromUTF8( projectKey );
+
+    // LoadProject() reports minimal project files as failures but loads them anyway.
+    mgr.LoadProject( projectPath, false );
+    PROJECT* project = mgr.GetProject( projectPath );
+
+    // Never let the loader fall back to the user's project: it would hand back (and later
+    // free) the open schematic, and unloading it would close the user's project.
+    if( !project || project == &mgr.Prj() || !isInside( project->GetProjectFullName(), m_workDir ) )
+    {
+        if( project && project != &mgr.Prj() )
+            mgr.UnloadProject( project, false );
+
+        return discard();
     }
 
+    SCHEMATIC* schematic = nullptr;
+
+    try
+    {
+        schematic = EESCHEMA_HELPERS::LoadSchematic( rootFile, SCH_IO_MGR::SCH_KICAD, false, false, project, false );
+    }
+    catch( const std::exception& e )
+    {
+        wxLogTrace( traceEditJournal, wxS( "Replay: cannot load schematic: %s" ), e.what() );
+    }
+    catch( const IO_ERROR& e )
+    {
+        wxLogTrace( traceEditJournal, wxS( "Replay: cannot load schematic: %s" ), e.What() );
+    }
+
+    // project is never the active one, so the loader cannot have handed back the open
+    // schematic; check anyway that what came back belongs to the replay.
+    if( !schematic || &schematic->Project() != project )
+    {
+        wxLogTrace( traceEditJournal, wxS( "Replay: cannot load schematic %s" ), rootFile );
+        mgr.UnloadProject( project, false );
+        return discard();
+    }
+
+    releaseState();
+
     m_schematic.reset( schematic );
-    m_project = &schematic->Project();
+    m_project = project;
+    m_generationDir = generationDir;
+    m_projectFileKey = projectKey;
+    m_projectFileContent = projectContent;
     return true;
 }
 
@@ -197,10 +340,13 @@ bool SCH_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
     if( !m_schematic )
         return aStates.empty();
 
-    bool                               ok = true;
-    bool                               sheetsChanged = false;
-    std::map<KIID, SCH_SCREEN*>        keptSheetScreens;
-    std::map<std::string, SCH_SCREEN*> screenCache;
+    bool                                                   ok = true;
+    bool                                                   sheetsChanged = false;
+    std::map<KIID, SCH_SCREEN*>                            keptSheetScreens;
+    std::map<std::string, SCH_SCREEN*>                     screenCache;
+    std::map<KIID, EDA_GROUP*>                             groupOf;
+    std::set<EDA_GROUP*>                                   deletedGroups;
+    std::vector<std::pair<SCH_GROUP*, const std::string*>> newGroups;
 
     auto screenFor = [&]( const std::string& aKey ) -> SCH_SCREEN*
     {
@@ -221,6 +367,62 @@ bool SCH_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
             wxLogTrace( traceEditJournal, wxS( "Replay: no screen '%s' for %s" ), state.sheet, state.kiid );
             ok = false;
             continue;
+        }
+
+        // Parse first: an item whose new state cannot be parsed stays as it is.
+        SCH_SHEET              scratchSheet;
+        SCH_SCREEN*            scratchScreen = new SCH_SCREEN( m_schematic.get() );
+        std::vector<SCH_ITEM*> parsed;
+
+        scratchSheet.SetScreen( scratchScreen );
+
+        if( state.state && !state.state->empty() )
+        {
+            try
+            {
+                STRING_LINE_READER reader( *state.state, wxS( "journal" ) );
+                SCH_IO_KICAD_SEXPR io;
+                io.LoadContent( reader, &scratchSheet );
+            }
+            catch( const IO_ERROR& e )
+            {
+                wxLogTrace( traceEditJournal, wxS( "Replay: cannot parse %s: %s" ), state.kiid, e.What() );
+                ok = false;
+                continue;
+            }
+            catch( const std::exception& e )
+            {
+                wxLogTrace( traceEditJournal, wxS( "Replay: cannot parse %s: %s" ), state.kiid, e.what() );
+                ok = false;
+                continue;
+            }
+
+            for( SCH_ITEM* item : scratchScreen->Items() )
+                parsed.push_back( item );
+
+            for( SCH_ITEM* item : parsed )
+            {
+                // Each state is parsed alone, so group links are rebuilt below from the
+                // groups' member lists.
+                if( EDA_GROUP* group = item->GetParentGroup() )
+                    group->RemoveItem( item );
+
+                if( SCH_GROUP* group = dynamic_cast<SCH_GROUP*>( item ) )
+                    group->RemoveAll();
+
+                if( item->Type() == SCH_SYMBOL_T )
+                {
+                    SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
+                    const auto& libSymbols = scratchScreen->GetLibSymbols();
+                    auto        lib = libSymbols.find( symbol->GetSchSymbolLibraryName() );
+
+                    if( lib != libSymbols.end() )
+                        symbol->SetLibSymbol( new LIB_SYMBOL( *lib->second ) );
+                }
+            }
+
+            // Keep the items; the scratch sheet frees the screen and its library symbols.
+            scratchScreen->Clear( false );
         }
 
         KIID      id( wxString::FromUTF8( state.kiid ) );
@@ -251,50 +453,22 @@ bool SCH_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
                 sheetsChanged = true;
             }
 
+            // Unlink group membership both ways before freeing anything.
+            if( EDA_GROUP* group = existing->GetParentGroup() )
+            {
+                groupOf[id] = group;
+                group->RemoveItem( existing );
+            }
+
+            if( SCH_GROUP* group = dynamic_cast<SCH_GROUP*>( existing ) )
+            {
+                deletedGroups.insert( group );
+                group->RemoveAll();
+            }
+
             screen->Remove( existing );
             delete existing;
         }
-
-        if( !state.state || state.state->empty() )
-            continue;
-
-        SCH_SHEET   scratchSheet;
-        SCH_SCREEN* scratchScreen = new SCH_SCREEN( m_schematic.get() );
-        scratchSheet.SetScreen( scratchScreen );
-
-        try
-        {
-            STRING_LINE_READER reader( *state.state, wxS( "journal" ) );
-            SCH_IO_KICAD_SEXPR io;
-            io.LoadContent( reader, &scratchSheet );
-        }
-        catch( const IO_ERROR& e )
-        {
-            wxLogTrace( traceEditJournal, wxS( "Replay: cannot parse %s: %s" ), state.kiid, e.What() );
-            ok = false;
-            continue;
-        }
-
-        std::vector<SCH_ITEM*> parsed;
-
-        for( SCH_ITEM* item : scratchScreen->Items() )
-            parsed.push_back( item );
-
-        for( SCH_ITEM* item : parsed )
-        {
-            if( item->Type() == SCH_SYMBOL_T )
-            {
-                SCH_SYMBOL* symbol = static_cast<SCH_SYMBOL*>( item );
-                const auto& libSymbols = scratchScreen->GetLibSymbols();
-                auto        lib = libSymbols.find( symbol->GetSchSymbolLibraryName() );
-
-                if( lib != libSymbols.end() )
-                    symbol->SetLibSymbol( new LIB_SYMBOL( *lib->second ) );
-            }
-        }
-
-        // Keep the items; the scratch sheet frees the screen and its library symbols.
-        scratchScreen->Clear( false );
 
         for( SCH_ITEM* item : parsed )
         {
@@ -311,47 +485,124 @@ bool SCH_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
                 }
                 else
                 {
-                    wxFileName fn( sheet->GetFileName() );
-
-                    if( fn.IsRelative() )
-                        fn.MakeAbsolute( m_workDir );
-
-                    SCH_SCREEN* sub = nullptr;
-                    SCH_SCREENS all( m_schematic->Root() );
-
-                    for( SCH_SCREEN* s = all.GetFirst(); s; s = all.GetNext() )
-                    {
-                        if( wxFileName( s->GetFileName() ) == fn )
-                            sub = s;
-                    }
-
-                    if( !sub )
-                    {
-                        sub = new SCH_SCREEN( m_schematic.get() );
-                        sub->SetFileName( fn.GetFullPath() );
-                    }
-
-                    sheet->SetScreen( sub );
+                    sheet->SetScreen( screenForSheetFile( sheet->GetFileName(), screen ) );
                 }
 
                 sheetsChanged = true;
             }
 
+            if( SCH_GROUP* group = dynamic_cast<SCH_GROUP*>( item ) )
+                newGroups.emplace_back( group, &*state.state );
+
             screen->Append( item );
         }
     }
 
-    // Sheets deleted for good release the extra reference taken above.
+    std::erase_if( groupOf,
+                   [&]( const auto& aEntry )
+                   {
+                       return deletedGroups.count( aEntry.second ) > 0;
+                   } );
+
+    // A modified item stays in its group; the group's own state only lists members.
+    for( const auto& [id, group] : groupOf )
+    {
+        for( const JOURNAL_ITEM_STATE& state : aStates )
+        {
+            if( KIID( wxString::FromUTF8( state.kiid ) ) != id )
+                continue;
+
+            if( SCH_SCREEN* screen = screenFor( state.sheet ) )
+            {
+                for( SCH_ITEM* item : screen->Items() )
+                {
+                    if( item->m_Uuid == id && !item->GetParentGroup() )
+                        group->AddItem( item );
+                }
+            }
+        }
+    }
+
+    for( const auto& [group, groupState] : newGroups )
+    {
+        SCH_SCREEN* screen = nullptr;
+
+        for( const JOURNAL_ITEM_STATE& state : aStates )
+        {
+            if( state.state && &*state.state == groupState )
+                screen = screenFor( state.sheet );
+        }
+
+        if( !screen )
+            continue;
+
+        for( const KIID& memberId : JournalGroupMembers( *groupState ) )
+        {
+            for( SCH_ITEM* item : screen->Items() )
+            {
+                if( item->m_Uuid == memberId && item != group )
+                {
+                    if( EDA_GROUP* old = item->GetParentGroup() )
+                        old->RemoveItem( item );
+
+                    group->AddItem( item );
+                }
+            }
+        }
+    }
+
+    // Sheets deleted here keep their sub-screen aside, so undoing the delete restores it.
     for( auto& [id, sub] : keptSheetScreens )
     {
         sub->DecRefCount();
 
         if( sub->GetRefCount() == 0 )
-            delete sub;
+        {
+            wxString file = wxFileName( sub->GetFileName() ).GetFullPath();
+            auto     old = m_detachedScreens.find( file );
+
+            if( old != m_detachedScreens.end() && old->second != sub )
+                delete old->second;
+
+            m_detachedScreens[file] = sub;
+        }
     }
 
     if( sheetsChanged )
         m_schematic->RefreshHierarchy();
 
     return ok;
+}
+
+
+SCH_SCREEN* SCH_JOURNAL_APPLIER::screenForSheetFile( const wxString& aFileName, SCH_SCREEN* aParent )
+{
+    // Sheet file names are relative to the file of the sheet that holds them.
+    wxFileName fn( aFileName );
+
+    if( fn.IsRelative() )
+        fn.MakeAbsolute( wxFileName( aParent->GetFileName() ).GetPath() );
+
+    fn.Normalize( wxPATH_NORM_DOTS | wxPATH_NORM_ABSOLUTE );
+
+    SCH_SCREENS all( m_schematic->Root() );
+
+    for( SCH_SCREEN* s = all.GetFirst(); s; s = all.GetNext() )
+    {
+        if( wxFileName( s->GetFileName() ) == fn )
+            return s;
+    }
+
+    auto detached = m_detachedScreens.find( fn.GetFullPath() );
+
+    if( detached != m_detachedScreens.end() )
+    {
+        SCH_SCREEN* screen = detached->second;
+        m_detachedScreens.erase( detached );
+        return screen;
+    }
+
+    SCH_SCREEN* screen = new SCH_SCREEN( m_schematic.get() );
+    screen->SetFileName( fn.GetFullPath() );
+    return screen;
 }

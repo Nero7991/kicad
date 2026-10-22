@@ -30,6 +30,7 @@
 #include <sch_render_settings.h>
 #include <bitmaps.h>
 #include <sch_edit_frame.h>
+#include <sch_edit_journal.h>
 #include <sch_commit.h>
 #include <connectivity/conn_navigation.h>
 #include <schematic.h>
@@ -497,6 +498,7 @@ void HIERARCHY_PANE::resyncAfterTopLevelSheetChange( const SCH_SHEET_PATH& aPrev
         m_frame->DisplayCurrentSheet();
 
     m_frame->OnModify();
+    SCH_EDIT_JOURNAL::OnDesignChanged( m_frame, _( "Top-Level Sheets" ) );
 }
 
 

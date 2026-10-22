@@ -34,6 +34,7 @@
 #include <project/net_settings.h>
 #include <sch_edit_frame.h>
 #include <sch_marker.h>
+#include <sch_edit_journal.h>
 #include <settings/color_settings.h>
 #include <sch_painter.h>
 #include <connection_graph.h>
@@ -150,6 +151,7 @@ void SCH_EDIT_FRAME::ShowSchematicSetupDialog( const wxString& aInitialPage )
         Kiway().CommonSettingsChanged( TEXTVARS_CHANGED );
 
         Pgm().GetSettingsManager().SaveProject();
+        SCH_EDIT_JOURNAL::OnDesignChanged( this, _( "Schematic Setup" ) );
 
         ApplyProjectFileSettings();
         RefreshProjectSettings( oldAliases != Prj().GetProjectFile().m_BusAliases );

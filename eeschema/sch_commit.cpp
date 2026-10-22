@@ -600,6 +600,9 @@ void SCH_COMMIT::pushSchEdit( const wxString& aMessage, int aCommitFlags )
         }
     }
 
+    if( !( aCommitFlags & SKIP_UNDO ) && frame )
+        SCH_EDIT_JOURNAL::OnEditFinished( frame );
+
     if( refreshHierarchy && frame )
         frame->UpdateHierarchyNavigator();
 
@@ -637,6 +640,27 @@ void SCH_COMMIT::Push( const wxString& aMessage, int aCommitFlags )
     }
 
     clear();
+}
+
+
+void SCH_COMMIT::GetJournalPickers( PICKED_ITEMS_LIST& aList ) const
+{
+    for( const COMMIT_LINE& ent : m_entries )
+    {
+        UNDO_REDO status;
+
+        switch( ent.m_type & CHT_TYPE )
+        {
+        case CHT_ADD: status = UNDO_REDO::NEWITEM; break;
+        case CHT_REMOVE: status = UNDO_REDO::DELETED; break;
+        case CHT_MODIFY: status = UNDO_REDO::CHANGED; break;
+        default: continue;
+        }
+
+        ITEM_PICKER picker( ent.m_screen, ent.m_item, status );
+        picker.SetLink( ent.m_copy );
+        aList.PushItem( picker );
+    }
 }
 
 

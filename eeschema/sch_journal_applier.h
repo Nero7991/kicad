@@ -23,6 +23,7 @@
 
 #pragma once
 
+#include <map>
 #include <memory>
 #include <string>
 
@@ -61,13 +62,29 @@ public:
     /// Directory holding the replayed project files.
     const wxString& GetWorkDir() const { return m_workDir; }
 
-private:
-    bool writeFiles( const JOURNAL_FILES& aFiles, wxString* aRootFile );
+    /// Free the replayed schematic and unload its private project now.
+    void Release() { releaseState(); }
 
 private:
-    wxString                   m_workDir;
+    bool writeFiles( const JOURNAL_FILES& aFiles, const wxString& aProjectDir, std::string* aProjectKey,
+                     std::string* aProjectContent, wxString* aRootFile );
+
+    /// Free the current schematic, its project and its folder.
+    void releaseState();
+
+    /// The screen a new sheet item in aParent refers to: an existing one, one set aside when
+    /// its sheet was deleted, or a new empty screen.
+    SCH_SCREEN* screenForSheetFile( const wxString& aFileName, SCH_SCREEN* aParent );
+
+private:
+    wxString                   m_workDir;       ///< private temp dir, removed on destruction
+    wxString                   m_generationDir; ///< folder of the currently loaded state
+    int                        m_generation = 0;
     PROJECT*                   m_project = nullptr;
     std::unique_ptr<SCHEMATIC> m_schematic;
     std::string                m_projectFileKey;
     std::string                m_projectFileContent;
+
+    /// Sub-screens of deleted sheets, by absolute file name.
+    std::map<wxString, SCH_SCREEN*> m_detachedScreens;
 };

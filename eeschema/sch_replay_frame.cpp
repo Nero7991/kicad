@@ -29,7 +29,10 @@
 #include <bitmaps.h>
 #include <core/kicad_algo.h>
 #include <project.h>
+#include <gal/graphics_abstraction_layer.h>
+#include <gal/painter.h>
 #include <sch_draw_panel.h>
+#include <settings/color_settings.h>
 #include <sch_edit_frame.h>
 #include <sch_edit_journal.h>
 #include <sch_replay_renderer.h>
@@ -120,8 +123,17 @@ SCH_REPLAY_FRAME::SCH_REPLAY_FRAME( SCH_EDIT_FRAME* aEditor ) :
                               wxString::Format( _( "Replay Edit History - %s" ), aEditor->Prj().GetProjectName() ),
                               EDIT_JOURNAL::EDITOR::SCH )
 {
-    m_schCanvas = new SCH_DRAW_PANEL( this, wxID_ANY, wxDefaultPosition, wxSize( 800, 600 ),
-                                      aEditor->GetGalDisplayOptions(), aEditor->GetCanvas()->GetBackend() );
+    m_schCanvas = new SCH_DRAW_PANEL( this, wxID_ANY, wxDefaultPosition, wxSize( 800, 600 ), m_displayOptions,
+                                      aEditor->GetCanvas()->GetBackend() );
+
+    // Without an owning editor the canvas starts with the default theme; use the editor's.
+    if( COLOR_SETTINGS* colors = aEditor->GetColorSettings() )
+    {
+        KIGFX::RENDER_SETTINGS* settings = m_schCanvas->GetView()->GetPainter()->GetSettings();
+        settings->LoadColors( colors );
+        m_schCanvas->GetGAL()->SetClearColor( settings->GetBackgroundColor() );
+    }
+
     finishLayout( m_schCanvas );
     m_schCanvas->StartDrawing();
 }
@@ -199,13 +211,7 @@ void SCH_REPLAY_FRAME::displayState( const std::vector<KIID>& aHighlight, bool a
 
     if( aZoomToFit || sheetChanged )
     {
-        BOX2I box = SCH_REPLAY_RENDERER::ScreenExtents( shown );
-
-        if( box.GetWidth() > 0 && box.GetHeight() > 0 )
-        {
-            box.Inflate( std::max( box.GetWidth(), box.GetHeight() ) / 20 );
-            m_schCanvas->GetView()->SetViewport( BOX2D( box.GetOrigin(), box.GetSize() ) );
-        }
+        zoomToFit( SCH_REPLAY_RENDERER::ScreenExtents( shown ) );
     }
 
     m_schCanvas->ForceRefresh();

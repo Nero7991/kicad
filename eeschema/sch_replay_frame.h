@@ -53,6 +53,7 @@ protected:
     void             clearHighlight() override;
 
     std::unique_ptr<JOURNAL_FRAME_SOURCE> createOffscreenSource( int aWidth, int aHeight ) override;
+    void                                  releaseModel() override { m_applier.Release(); }
 
 private:
     SCH_JOURNAL_APPLIER    m_applier;

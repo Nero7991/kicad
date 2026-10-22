@@ -554,6 +554,7 @@ void SCH_EDIT_FRAME::PutDataInPreviousState( PICKED_ITEMS_LIST* aList )
         SCH_COMMIT localCommit( m_toolManager );
 
         RecalculateConnections( &localCommit, connectivityCleanUp );
+        SCH_EDIT_JOURNAL::OnConnectivityCleanup( this, localCommit );
 
         if( connectivityCleanUp == GLOBAL_CLEANUP )
             SetSheetNumberAndCount();
@@ -601,6 +602,7 @@ void SCH_EDIT_FRAME::RollbackSchematicFromUndo()
     {
         SCH_EDIT_JOURNAL::OnUndoRedo( this, undo, false );
         PutDataInPreviousState( undo );
+        SCH_EDIT_JOURNAL::OnEditFinished( this );
         undo->ClearListAndDeleteItems( []( EDA_ITEM* aItem )
                                        {
                                            delete aItem;

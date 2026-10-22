@@ -31,7 +31,10 @@
 #include <core/profile.h>
 #include <project.h>
 #include <richio.h>
+#include <journal_replay_frame.h>
+#include <sch_commit.h>
 #include <sch_edit_frame.h>
+#include <sch_sheet.h>
 #include <sch_io/kicad_sexpr/sch_io_kicad_sexpr.h>
 #include <sch_io/kicad_sexpr/sch_io_kicad_sexpr_lib_cache.h>
 #include <sch_symbol.h>
@@ -92,8 +95,12 @@ EDIT_JOURNAL* ensureJournal( SCH_EDIT_FRAME* aFrame )
 
     wxString projectFile = aFrame->Prj().GetProjectFullName();
 
+    // No project (a new, unsaved schematic): never keep logging into the last journal.
     if( projectFile.IsEmpty() )
+    {
+        s_journal.reset();
         return nullptr;
+    }
 
     wxString path = EDIT_JOURNAL::JournalPathForProject( projectFile );
 
@@ -110,6 +117,64 @@ EDIT_JOURNAL* ensureJournal( SCH_EDIT_FRAME* aFrame )
     }
 
     return s_journal.get();
+}
+
+
+/// The journal for an edit, or nullptr; closes it when recording was switched off or the frame
+/// now shows another project.
+EDIT_JOURNAL* activeJournal( SCH_EDIT_FRAME* aFrame )
+{
+    EDIT_JOURNAL* journal = SCH_EDIT_JOURNAL::GetJournal();
+
+    if( !journal )
+        return nullptr;
+
+    wxString projectFile = aFrame->Prj().GetProjectFullName();
+
+    if( !EDIT_JOURNAL::IsEnabled() || projectFile.IsEmpty()
+        || journal->GetPath() != EDIT_JOURNAL::JournalPathForProject( projectFile ) )
+    {
+        s_journal.reset();
+        return nullptr;
+    }
+
+    return journal;
+}
+
+
+/// Set by commits and undo/redo that replay cannot follow from item changes alone.
+wxString s_pendingSnapshot;
+
+
+/// Sheets created, deleted or pointed at another file need a snapshot: their screens are not
+/// item changes.
+bool changesSheetStructure( const PICKED_ITEMS_LIST& aList )
+{
+    for( unsigned ii = 0; ii < aList.GetCount(); ++ii )
+    {
+        SCH_SHEET* sheet = dynamic_cast<SCH_SHEET*>( aList.GetPickedItem( ii ) );
+
+        if( !sheet )
+            continue;
+
+        UNDO_REDO status = aList.GetPickedItemStatus( ii );
+
+        if( status == UNDO_REDO::NEWITEM || status == UNDO_REDO::DELETED )
+            return true;
+
+        SCH_SHEET* link = dynamic_cast<SCH_SHEET*>( aList.GetPickedItemLink( ii ) );
+
+        if( link && link->GetFileName() != sheet->GetFileName() )
+            return true;
+    }
+
+    return false;
+}
+
+
+void logSnapshot( SCH_EDIT_FRAME* aFrame, EDIT_JOURNAL* aJournal, const wxString& aLabel )
+{
+    aJournal->LogSnapshot( aLabel, SCH_EDIT_JOURNAL::SnapshotFiles( aFrame->Schematic() ) );
 }
 } // namespace
 
@@ -134,7 +199,8 @@ std::string SCH_EDIT_JOURNAL::ScreenKey( const SCH_SCREEN* aScreen, const SCHEMA
 }
 
 
-std::string SCH_EDIT_JOURNAL::FormatItem( SCH_ITEM* aItem, SCH_SCREEN* aScreen, SCHEMATIC& aSchematic )
+std::string SCH_EDIT_JOURNAL::FormatItem( SCH_ITEM* aItem, SCH_SCREEN* aScreen, SCHEMATIC& aSchematic,
+                                          bool aOwnLibSymbol )
 {
     if( !aItem || !isJournaledType( aItem->Type() ) || !aSchematic.HasHierarchy() )
         return std::string();
@@ -162,7 +228,9 @@ std::string SCH_EDIT_JOURNAL::FormatItem( SCH_ITEM* aItem, SCH_SCREEN* aScreen, 
         wxString    name =
                 symbol->UseLibIdLookup() ? symbol->GetLibId().Format().wx_str() : symbol->GetSchSymbolLibraryName();
 
-        if( aScreen && !aScreen->GetLibSymbols().count( name ) && symbol->GetLibSymbolRef() )
+        // Pre-edit images use their own copy too: "Update Symbols from Library" replaces the
+        // screen's definition under the same name before the journal sees the commit.
+        if( aScreen && ( aOwnLibSymbol || !aScreen->GetLibSymbols().count( name ) ) && symbol->GetLibSymbolRef() )
         {
             formatter.Print( "(lib_symbols" );
             SCH_IO_KICAD_SEXPR_LIB_CACHE::SaveSymbol( symbol->GetLibSymbolRef().get(), formatter, name, false );
@@ -211,16 +279,24 @@ std::vector<EDIT_JOURNAL_CHANGE> SCH_EDIT_JOURNAL::BuildChanges( const PICKED_IT
             change.change = "delete";
             // Undo re-inserts the removed item itself, not its image, except for groups,
             // which lose their members on removal (see the PCB side).
-            change.before = FormatItem( link && item->Type() == SCH_GROUP_T ? link : item, screen, aSchematic );
+            if( link && item->Type() == SCH_GROUP_T )
+                change.before = FormatItem( link, screen, aSchematic, true );
+            else
+                change.before = FormatItem( item, screen, aSchematic );
+
             break;
 
         case UNDO_REDO::CHANGED:
             change.change = "modify";
 
             if( link )
-                change.before = FormatItem( link, screen, aSchematic );
+                change.before = FormatItem( link, screen, aSchematic, true );
 
             change.after = FormatItem( item, screen, aSchematic );
+
+            if( change.before == change.after )
+                continue;
+
             break;
 
         default: continue;
@@ -275,27 +351,48 @@ std::vector<std::pair<std::string, std::string>> SCH_EDIT_JOURNAL::SnapshotFiles
 
 void SCH_EDIT_JOURNAL::OnCommitPushed( SCH_EDIT_FRAME* aFrame, const wxString& aLabel, bool aStoredUndo )
 {
-    EDIT_JOURNAL* journal = GetJournal();
-
-    if( !aFrame || !journal || !aStoredUndo )
+    if( !aFrame || !aStoredUndo )
         return;
 
-    // The top undo command holds this commit's pickers plus anything connectivity cleanup
-    // (wire merging, junctions) appended to it.
+    EDIT_JOURNAL* journal = activeJournal( aFrame );
+
+    if( !journal )
+        return;
+
+    // SaveCopyInUndoList( ..., aAppend = false ) just stored this commit as the top command.
     PICKED_ITEMS_LIST* command = aFrame->PopCommandFromUndoList();
 
     if( !command )
         return;
 
-    PROF_TIMER                       timer;
-    std::vector<EDIT_JOURNAL_CHANGE> changes = BuildChanges( *command, aFrame->Schematic() );
-    size_t                           count = changes.size();
+    EDIT_JOURNAL::SEQ seq = EDIT_JOURNAL::NOTHING_JOURNALED;
 
-    if( !changes.empty() )
-        command->JournalEvents().push_back( journal->LogCommit( aLabel, std::move( changes ) ) );
+    EDIT_JOURNAL::RunHook( s_journal, aFrame,
+                           [&]()
+                           {
+                               PROF_TIMER                       timer;
+                               std::vector<EDIT_JOURNAL_CHANGE> changes = BuildChanges( *command, aFrame->Schematic() );
+                               size_t                           count = changes.size();
 
-    wxLogTrace( traceEditJournal, wxS( "Journaled '%s': %zu items in %.2f ms on the UI thread" ), aLabel, count,
-                timer.msecs() );
+                               if( !changes.empty() )
+                                   seq = journal->LogCommit( aLabel, std::move( changes ) );
+
+                               if( changesSheetStructure( *command ) )
+                                   s_pendingSnapshot = aLabel;
+
+                               wxLogTrace( traceEditJournal,
+                                           wxS( "Journaled '%s': %zu items in %.2f ms on the UI thread" ), aLabel,
+                                           count, timer.msecs() );
+                           } );
+
+    // Tagged even when nothing was journaled, so its undo is not taken for an untracked edit.
+    try
+    {
+        command->JournalEvents().push_back( seq );
+    }
+    catch( ... )
+    {
+    }
 
     aFrame->PushCommandToUndoList( command );
 }
@@ -303,41 +400,127 @@ void SCH_EDIT_JOURNAL::OnCommitPushed( SCH_EDIT_FRAME* aFrame, const wxString& a
 
 void SCH_EDIT_JOURNAL::OnUndoRedo( SCH_EDIT_FRAME* aFrame, PICKED_ITEMS_LIST* aCommand, bool aIsRedo )
 {
-    EDIT_JOURNAL* journal = GetJournal();
-
-    if( !aFrame || !journal || !aCommand )
+    if( !aFrame || !aCommand )
         return;
 
-    std::vector<uint64_t>& events = aCommand->JournalEvents();
+    EDIT_JOURNAL* journal = activeJournal( aFrame );
 
-    if( aIsRedo )
+    if( !journal )
+        return;
+
+    EDIT_JOURNAL::RunHook(
+            s_journal, aFrame,
+            [&]()
+            {
+                wxString label = aIsRedo ? wxS( "Redo (resync)" ) : wxS( "Undo (resync)" );
+
+                if( !journal->LogUndoRedo( aCommand->GetDescription(), aCommand->JournalEvents(), aIsRedo ) )
+                {
+                    s_pendingSnapshot = label;
+                }
+                else if( changesSheetStructure( *aCommand ) )
+                {
+                    s_pendingSnapshot = label;
+                }
+            } );
+}
+
+
+void SCH_EDIT_JOURNAL::OnConnectivityCleanup( SCH_EDIT_FRAME* aFrame, const SCH_COMMIT& aCleanup )
+{
+    if( !aFrame )
+        return;
+
+    EDIT_JOURNAL* journal = activeJournal( aFrame );
+
+    if( !journal )
+        return;
+
+    EDIT_JOURNAL::RunHook( s_journal, aFrame,
+                           [&]()
+                           {
+                               PICKED_ITEMS_LIST pickers;
+                               aCleanup.GetJournalPickers( pickers );
+
+                               std::vector<EDIT_JOURNAL_CHANGE> changes = BuildChanges( pickers, aFrame->Schematic() );
+                               pickers.ClearItemsList();
+
+                               // Not part of any undo command: undo leaves cleanup in place, and the
+                               // cleanup that follows the undo is journaled again here.
+                               if( !changes.empty() )
+                                   journal->LogCommit( _( "Clean Up Connections" ), std::move( changes ) );
+                           } );
+}
+
+
+void SCH_EDIT_JOURNAL::OnEditFinished( SCH_EDIT_FRAME* aFrame )
+{
+    if( s_pendingSnapshot.IsEmpty() || !aFrame )
+        return;
+
+    wxString label = s_pendingSnapshot;
+    s_pendingSnapshot.clear();
+
+    if( EDIT_JOURNAL* journal = activeJournal( aFrame ) )
     {
-        for( uint64_t seq : events )
-            journal->LogRedo( aCommand->GetDescription(), seq );
+        EDIT_JOURNAL::RunHook( s_journal, aFrame,
+                               [&]()
+                               {
+                                   logSnapshot( aFrame, journal, label );
+                               } );
     }
-    else
+}
+
+
+void SCH_EDIT_JOURNAL::OnDesignChanged( SCH_EDIT_FRAME* aFrame, const wxString& aLabel )
+{
+    if( !aFrame )
+        return;
+
+    if( EDIT_JOURNAL* journal = activeJournal( aFrame ) )
     {
-        for( auto it = events.rbegin(); it != events.rend(); ++it )
-            journal->LogUndo( aCommand->GetDescription(), *it );
+        EDIT_JOURNAL::RunHook( s_journal, aFrame,
+                               [&]()
+                               {
+                                   logSnapshot( aFrame, journal, aLabel );
+                               } );
     }
 }
 
 
 void SCH_EDIT_JOURNAL::OnSchematicLoaded( SCH_EDIT_FRAME* aFrame )
 {
-    if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
-        journal->LogSnapshot( wxS( "Open" ), SnapshotFiles( aFrame->Schematic() ) );
+    s_pendingSnapshot.clear();
+
+    EDIT_JOURNAL::RunHook( s_journal, aFrame,
+                           [&]()
+                           {
+                               if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
+                                   logSnapshot( aFrame, journal, wxS( "Open" ) );
+                           } );
 }
 
 
 void SCH_EDIT_JOURNAL::OnSchematicSaved( SCH_EDIT_FRAME* aFrame )
 {
-    if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
-        journal->LogSnapshot( wxS( "Save" ), SnapshotFiles( aFrame->Schematic() ) );
+    EDIT_JOURNAL::RunHook( s_journal, aFrame,
+                           [&]()
+                           {
+                               if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
+                                   logSnapshot( aFrame, journal, wxS( "Save" ) );
+                           } );
+}
+
+
+void SCH_EDIT_JOURNAL::OnProjectChanging( SCH_EDIT_FRAME* aFrame )
+{
+    JOURNAL_REPLAY_FRAME::CloseFor( aFrame );
 }
 
 
 void SCH_EDIT_JOURNAL::OnFrameClosed( SCH_EDIT_FRAME* aFrame )
 {
+    JOURNAL_REPLAY_FRAME::CloseFor( aFrame );
+    s_pendingSnapshot.clear();
     s_journal.reset();
 }
