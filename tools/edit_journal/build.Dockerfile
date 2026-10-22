@@ -14,4 +14,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libngspice0-dev unixodbc-dev libpoppler-glib-dev libzstd-dev libbz2-dev \
     libspnav-dev libtbb-dev libsqlite3-dev zlib1g-dev \
     ffmpeg xvfb xauth mesa-utils libgl1-mesa-dri sqlite3 gdb xdotool imagemagick \
+    clang-format python3-pytest python3-cairosvg python3-pil python3-numpy \
     && rm -rf /var/lib/apt/lists/*
