@@ -23,6 +23,14 @@
 
 #include <journal_replayer.h>
 
+#include <regex>
+
+#include <wx/filename.h>
+
+#include <wx/filefn.h>
+
+#include <wx/ffile.h>
+
 #include <algorithm>
 
 #include <sqlite3.h>
@@ -101,7 +109,9 @@ bool JOURNAL_REPLAYER::Open( const wxString& aPath, wxString* aError )
 
     sqlite3_bind_text( stmt.m_stmt, 1, m_editor == EDIT_JOURNAL::EDITOR::PCB ? "pcb" : "sch", -1, SQLITE_STATIC );
 
-    while( sqlite3_step( stmt.m_stmt ) == SQLITE_ROW )
+    int rc;
+
+    while( ( rc = sqlite3_step( stmt.m_stmt ) ) == SQLITE_ROW )
     {
         JOURNAL_EVENT event;
         event.id = sqlite3_column_int64( stmt.m_stmt, 0 );
@@ -112,6 +122,15 @@ bool JOURNAL_REPLAYER::Open( const wxString& aPath, wxString* aError )
 
         m_indexById[event.id] = (int) m_events.size();
         m_events.push_back( std::move( event ) );
+    }
+
+    if( rc != SQLITE_DONE )
+    {
+        if( aError )
+            *aError = wxString::Format( wxS( "Cannot read journal '%s': %s" ), aPath, sqlite3_errmsg( m_db ) );
+
+        Close();
+        return false;
     }
 
     return true;
@@ -127,6 +146,8 @@ void JOURNAL_REPLAYER::Close()
     m_events.clear();
     m_indexById.clear();
     m_keyframes.clear();
+    m_keyframeBytes = 0;
+    m_emptySnapshots.clear();
     m_position = -1;
     m_lastAnchor = -1;
 }
@@ -135,7 +156,7 @@ void JOURNAL_REPLAYER::Close()
 void JOURNAL_REPLAYER::SetApplier( JOURNAL_APPLIER* aApplier )
 {
     m_applier = aApplier;
-    m_keyframes.clear();
+    ClearKeyframes();
     m_position = -1;
     m_lastAnchor = -1;
 }
@@ -168,11 +189,16 @@ std::vector<JOURNAL_REPLAYER::CHANGE> JOURNAL_REPLAYER::loadChanges( int64_t aEv
                                                    "ORDER BY rowid" );
 
     if( !stmt.m_stmt )
+    {
+        m_readError = true;
         return changes;
+    }
 
     sqlite3_bind_int64( stmt.m_stmt, 1, aEventId );
 
-    while( sqlite3_step( stmt.m_stmt ) == SQLITE_ROW )
+    int rc;
+
+    while( ( rc = sqlite3_step( stmt.m_stmt ) ) == SQLITE_ROW )
     {
         CHANGE change;
         change.sheet = columnText( stmt.m_stmt, 0 ).value_or( "" );
@@ -181,6 +207,13 @@ std::vector<JOURNAL_REPLAYER::CHANGE> JOURNAL_REPLAYER::loadChanges( int64_t aEv
         change.before = columnText( stmt.m_stmt, 3 );
         change.after = columnText( stmt.m_stmt, 4 );
         changes.push_back( std::move( change ) );
+    }
+
+    if( rc != SQLITE_DONE )
+    {
+        wxLogTrace( traceEditJournal, wxS( "Replay: cannot read changes of event %lld: %s" ), (long long) aEventId,
+                    sqlite3_errmsg( m_db ) );
+        m_readError = true;
     }
 
     return changes;
@@ -197,13 +230,24 @@ JOURNAL_FILES JOURNAL_REPLAYER::SnapshotFiles( int aIndex )
     STMT stmt( m_db, "SELECT file, content FROM snapshots WHERE event_id = ? ORDER BY rowid" );
 
     if( !stmt.m_stmt )
+    {
+        m_readError = true;
         return files;
+    }
 
     sqlite3_bind_int64( stmt.m_stmt, 1, m_events[aIndex].id );
 
-    while( sqlite3_step( stmt.m_stmt ) == SQLITE_ROW )
+    int rc;
+
+    while( ( rc = sqlite3_step( stmt.m_stmt ) ) == SQLITE_ROW )
     {
         files.emplace_back( columnText( stmt.m_stmt, 0 ).value_or( "" ), columnText( stmt.m_stmt, 1 ).value_or( "" ) );
+    }
+
+    if( rc != SQLITE_DONE )
+    {
+        m_readError = true;
+        files.clear();
     }
 
     return files;
@@ -235,6 +279,12 @@ std::vector<JOURNAL_ITEM_STATE> JOURNAL_REPLAYER::StatesForEvent( int aIndex )
     }
     else if( event.kind == "undo" )
     {
+        if( !event.ref )
+        {
+            // The editor logs a snapshot right after an undo it could not resolve.
+            wxLogTrace( traceEditJournal, wxS( "Replay: undo event %lld names no commit" ), (long long) event.id );
+        }
+
         std::vector<CHANGE> changes = loadChanges( event.ref );
 
         // Reverse order, so an item changed twice in one commit ends in its first state.
@@ -270,21 +320,84 @@ bool JOURNAL_REPLAYER::applyEvent( int aIndex )
         // A snapshot that holds no files for this editor (e.g. a board saved before it existed
         // on disk) is not an anchor.
         if( files.empty() )
-            return true;
+        {
+            m_emptySnapshots.insert( aIndex );
+            return !m_readError;
+        }
 
         m_lastAnchor = aIndex;
         return m_applier->LoadState( files );
     }
 
-    bool ok = m_applier->Apply( StatesForEvent( aIndex ) );
+    m_readError = false;
+    std::vector<JOURNAL_ITEM_STATE> states = StatesForEvent( aIndex );
 
-    if( aIndex - m_lastAnchor >= KEYFRAME_INTERVAL )
+    if( m_readError )
+        return false;
+
+    bool ok = m_applier->Apply( states );
+
+    // Never preserve a state that did not apply cleanly.
+    if( ok && aIndex - m_lastAnchor >= KEYFRAME_INTERVAL )
     {
-        m_keyframes[aIndex] = m_applier->SaveState();
+        storeKeyframe( aIndex, m_applier->SaveState() );
         m_lastAnchor = aIndex;
     }
 
     return ok;
+}
+
+
+bool JOURNAL_REPLAYER::isAnchor( int aIndex )
+{
+    if( m_keyframes.count( aIndex ) )
+        return true;
+
+    if( m_events[aIndex].kind != "snapshot" || m_emptySnapshots.count( aIndex ) )
+        return false;
+
+    STMT stmt( m_db, "SELECT 1 FROM snapshots WHERE event_id = ? LIMIT 1" );
+
+    if( stmt.m_stmt )
+    {
+        sqlite3_bind_int64( stmt.m_stmt, 1, m_events[aIndex].id );
+
+        if( sqlite3_step( stmt.m_stmt ) == SQLITE_ROW )
+            return true;
+    }
+
+    m_emptySnapshots.insert( aIndex );
+    return false;
+}
+
+
+void JOURNAL_REPLAYER::storeKeyframe( int aIndex, JOURNAL_FILES aState )
+{
+    auto sizeOf = []( const JOURNAL_FILES& aFiles )
+    {
+        size_t bytes = 0;
+
+        for( const auto& [name, content] : aFiles )
+            bytes += name.size() + content.size();
+
+        return bytes;
+    };
+
+    // Bound memory: drop the keyframes farthest from the new one.
+    size_t bytes = sizeOf( aState );
+
+    while( !m_keyframes.empty() && m_keyframeBytes + bytes > m_keyframeBudget )
+    {
+        auto first = m_keyframes.begin();
+        auto last = std::prev( m_keyframes.end() );
+        auto victim = ( aIndex - first->first ) >= ( last->first - aIndex ) ? first : last;
+
+        m_keyframeBytes -= sizeOf( victim->second );
+        m_keyframes.erase( victim );
+    }
+
+    m_keyframeBytes += bytes;
+    m_keyframes[aIndex] = std::move( aState );
 }
 
 
@@ -295,7 +408,8 @@ bool JOURNAL_REPLAYER::SeekTo( int aIndex )
 
     aIndex = std::clamp( aIndex, 0, (int) m_events.size() - 1 );
 
-    int start = m_position + 1;
+    int  start = m_position + 1;
+    bool ok = true;
 
     if( aIndex < m_position || m_position < 0 )
     {
@@ -304,7 +418,7 @@ bool JOURNAL_REPLAYER::SeekTo( int aIndex )
 
         for( int ii = aIndex; ii >= 0; --ii )
         {
-            if( m_keyframes.count( ii ) || m_events[ii].kind == "snapshot" )
+            if( isAnchor( ii ) )
             {
                 anchor = ii;
                 break;
@@ -313,7 +427,7 @@ bool JOURNAL_REPLAYER::SeekTo( int aIndex )
 
         if( anchor >= 0 && m_keyframes.count( anchor ) )
         {
-            m_applier->LoadState( m_keyframes[anchor] );
+            ok = m_applier->LoadState( m_keyframes[anchor] );
             m_lastAnchor = anchor;
             start = anchor + 1;
         }
@@ -323,7 +437,7 @@ bool JOURNAL_REPLAYER::SeekTo( int aIndex )
         }
         else
         {
-            m_applier->LoadState( {} );
+            ok = m_applier->LoadState( {} );
             m_lastAnchor = -1;
             start = 0;
         }
@@ -335,21 +449,19 @@ bool JOURNAL_REPLAYER::SeekTo( int aIndex )
         {
             if( m_keyframes.count( ii ) )
             {
-                m_applier->LoadState( m_keyframes[ii] );
+                ok = m_applier->LoadState( m_keyframes[ii] );
                 m_lastAnchor = ii;
                 start = ii + 1;
                 break;
             }
 
-            if( m_events[ii].kind == "snapshot" )
+            if( isAnchor( ii ) )
             {
                 start = ii;
                 break;
             }
         }
     }
-
-    bool ok = true;
 
     for( int ii = start; ii <= aIndex; ++ii )
     {
@@ -363,4 +475,166 @@ bool JOURNAL_REPLAYER::SeekTo( int aIndex )
 
     m_position = aIndex;
     return ok;
+}
+
+
+std::vector<KIID> JournalGroupMembers( const std::string& aState )
+{
+    static const std::regex membersRe( R"re(\(members((?:\s+"[^"]*")+)\s*\))re" );
+    static const std::regex uuidRe( R"re("([^"]*)")re" );
+
+    std::vector<KIID> members;
+    std::smatch       match;
+
+    if( std::regex_search( aState, match, membersRe ) )
+    {
+        std::string list = match[1].str();
+
+        for( std::sregex_iterator it( list.begin(), list.end(), uuidRe ), end; it != end; ++it )
+            members.emplace_back( wxString::FromUTF8( ( *it )[1].str() ) );
+    }
+
+    return members;
+}
+
+
+namespace
+{
+/// Split a path into its components, either separator accepted.
+std::vector<wxString> pathComponents( const wxString& aPath )
+{
+    std::vector<wxString> parts;
+    wxString              part;
+
+    for( wxUniChar c : aPath )
+    {
+        if( c == '/' || c == '\\' )
+        {
+            if( !part.IsEmpty() )
+                parts.push_back( part );
+
+            part.clear();
+        }
+        else
+        {
+            part += c;
+        }
+    }
+
+    if( !part.IsEmpty() )
+        parts.push_back( part );
+
+    return parts;
+}
+
+
+/// Absolute path with "." and ".." resolved textually (wxFileName leaves a trailing "..").
+wxString normalizedPath( const wxString& aPath )
+{
+    wxFileName fn( aPath );
+    fn.MakeAbsolute();
+
+    wxString              full = fn.GetFullPath();
+    wxString              volume = fn.HasVolume() ? fn.GetVolume() + wxFileName::GetVolumeSeparator() : wxString();
+    std::vector<wxString> resolved;
+
+    for( const wxString& part : pathComponents( full.Mid( volume.Length() ) ) )
+    {
+        if( part == wxS( "." ) )
+            continue;
+
+        if( part == wxS( ".." ) )
+        {
+            if( !resolved.empty() )
+                resolved.pop_back();
+
+            continue;
+        }
+
+        resolved.push_back( part );
+    }
+
+    wxString path = volume;
+
+    for( const wxString& part : resolved )
+        path << wxFileName::GetPathSeparator() << part;
+
+    return path.IsEmpty() ? wxString( wxFileName::GetPathSeparator() ) : path;
+}
+} // namespace
+
+
+bool JournalSamePath( const wxString& aPathA, const wxString& aPathB )
+{
+#ifdef _WIN32
+    return normalizedPath( aPathA ).CmpNoCase( normalizedPath( aPathB ) ) == 0;
+#else
+    return normalizedPath( aPathA ) == normalizedPath( aPathB );
+#endif
+}
+
+
+bool JournalOutputPath( const wxString& aOutputDir, const std::string& aKey, wxString* aPath )
+{
+    wxString key = wxString::FromUTF8( aKey );
+
+    if( key.IsEmpty() || key.StartsWith( wxS( "/" ) ) || key.StartsWith( wxS( "\\" ) ) || key.Contains( wxS( ":" ) ) )
+        return false;
+
+    // Resolve the key on its own: it must never climb above the output folder, even briefly,
+    // and must name something below it.
+    std::vector<wxString> parts;
+
+    for( const wxString& part : pathComponents( key ) )
+    {
+        if( part == wxS( "." ) )
+            continue;
+
+        if( part == wxS( ".." ) )
+        {
+            if( parts.empty() )
+                return false;
+
+            parts.pop_back();
+            continue;
+        }
+
+        parts.push_back( part );
+    }
+
+    if( parts.empty() )
+        return false;
+
+    wxString path = normalizedPath( aOutputDir );
+
+    for( const wxString& part : parts )
+        path << wxFileName::GetPathSeparator() << part;
+
+    *aPath = path;
+    return true;
+}
+
+
+bool JournalWriteFile( const wxString& aPath, const std::string& aContent )
+{
+    wxLogNull silence; // failures are reported by the caller
+    wxString  temp = aPath + wxS( ".replay-tmp" );
+
+    {
+        wxFFile file( temp, wxS( "wb" ) );
+
+        if( !file.IsOpened() || !file.Write( aContent.data(), aContent.size() ) || !file.Close() )
+        {
+            wxRemoveFile( temp );
+            return false;
+        }
+    }
+
+    if( !wxRenameFile( temp, aPath, true ) )
+    {
+        wxRemoveFile( temp );
+        return false;
+    }
+
+    return true;
 }

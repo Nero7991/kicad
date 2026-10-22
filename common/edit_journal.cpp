@@ -33,6 +33,8 @@
 #include <wx/utils.h>
 
 #include <build_version.h>
+#include <eda_base_frame.h>
+#include <ki_exception.h>
 #include <pgm_base.h>
 #include <settings/common_settings.h>
 
@@ -79,6 +81,9 @@ static double nowSeconds()
     using namespace std::chrono;
     return duration<double>( system_clock::now().time_since_epoch() ).count();
 }
+
+
+std::atomic<EDIT_JOURNAL::SEQ> EDIT_JOURNAL::s_nextSeq{ 1 };
 
 
 static const char* kindName( int aKind )
@@ -218,7 +223,7 @@ bool EDIT_JOURNAL::Open( const wxString& aPath )
     }
 
     // The board and schematic editors may each hold a connection to the same journal.
-    sqlite3_busy_timeout( m_db, 5000 );
+    sqlite3_busy_timeout( m_db, m_busyTimeoutMs );
 
     if( !initSchema() || !prepareStatements() )
     {
@@ -231,6 +236,10 @@ bool EDIT_JOURNAL::Open( const wxString& aPath )
     m_path = aPath;
     m_stop = false;
     m_backlogWarned = false;
+    m_firstSeq = s_nextSeq.load();
+    m_failures = 0;
+    m_failureReported = false;
+    m_lastError.clear();
     m_writer = std::thread( &EDIT_JOURNAL::writerLoop, this );
 
     wxLogTrace( traceEditJournal, wxS( "Opened %s journal %s" ), editorName(), aPath );
@@ -255,6 +264,7 @@ void EDIT_JOURNAL::Close()
 
     if( m_db )
     {
+        sqlite3_wal_checkpoint_v2( m_db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr );
         sqlite3_close( m_db );
         m_db = nullptr;
         wxLogTrace( traceEditJournal, wxS( "Closed journal %s" ), m_path );
@@ -307,6 +317,25 @@ bool EDIT_JOURNAL::initSchema()
     }
 
     sqlite3_finalize( stmt );
+
+    // Never append to a journal written by a newer schema.
+    int stored = 0;
+
+    if( sqlite3_prepare_v2( m_db, "SELECT value FROM meta WHERE key = 'schema_version'", -1, &stmt, nullptr )
+        == SQLITE_OK )
+    {
+        if( sqlite3_step( stmt ) == SQLITE_ROW )
+            stored = sqlite3_column_int( stmt, 0 );
+
+        sqlite3_finalize( stmt );
+    }
+
+    if( stored != SCHEMA_VERSION )
+    {
+        wxLogTrace( traceEditJournal, wxS( "Journal schema version %d is not %d" ), stored, SCHEMA_VERSION );
+        return false;
+    }
+
     return true;
 }
 
@@ -346,7 +375,7 @@ EDIT_JOURNAL::SEQ EDIT_JOURNAL::enqueue( std::unique_ptr<RECORD> aRecord )
 
     {
         std::lock_guard<std::mutex> lock( m_mutex );
-        seq = m_nextSeq++;
+        seq = s_nextSeq++;
         aRecord->seq = seq;
         m_queue.push_back( std::move( aRecord ) );
 
@@ -404,14 +433,109 @@ EDIT_JOURNAL::SEQ EDIT_JOURNAL::LogSnapshot( const wxString&                    
 }
 
 
-void EDIT_JOURNAL::Flush()
+bool EDIT_JOURNAL::LogUndoRedo( const wxString& aLabel, const std::vector<SEQ>& aTags, bool aIsRedo )
+{
+    if( !IsOpen() )
+        return true;
+
+    bool resolved = !aTags.empty();
+
+    auto log = [&]( SEQ aSeq )
+    {
+        if( aSeq == NOTHING_JOURNALED )
+            return;
+
+        if( aSeq < m_firstSeq )
+        {
+            resolved = false;
+            return;
+        }
+
+        if( aIsRedo )
+            LogRedo( aLabel, aSeq );
+        else
+            LogUndo( aLabel, aSeq );
+    };
+
+    if( aIsRedo )
+    {
+        for( SEQ seq : aTags )
+            log( seq );
+    }
+    else
+    {
+        for( auto it = aTags.rbegin(); it != aTags.rend(); ++it )
+            log( *it );
+    }
+
+    return resolved;
+}
+
+
+bool EDIT_JOURNAL::Flush( int aTimeoutMs )
 {
     std::unique_lock<std::mutex> lock( m_mutex );
-    m_drained.wait( lock,
-                    [&]()
-                    {
-                        return ( m_queue.empty() && !m_writing ) || !m_writer.joinable();
-                    } );
+    return m_drained.wait_for( lock, std::chrono::milliseconds( aTimeoutMs ),
+                               [&]()
+                               {
+                                   return ( m_queue.empty() && !m_writing ) || !m_writer.joinable();
+                               } );
+}
+
+
+size_t EDIT_JOURNAL::FailureCount() const
+{
+    std::lock_guard<std::mutex> lock( m_mutex );
+    return m_failures;
+}
+
+
+wxString EDIT_JOURNAL::LastError() const
+{
+    std::lock_guard<std::mutex> lock( m_mutex );
+    return wxString::FromUTF8( m_lastError );
+}
+
+
+void EDIT_JOURNAL::RunHook( std::unique_ptr<EDIT_JOURNAL>& aJournal, EDA_BASE_FRAME* aFrame,
+                            const std::function<void()>& aHook )
+{
+    wxString problem;
+
+    try
+    {
+        aHook();
+    }
+    catch( const IO_ERROR& e )
+    {
+        problem = e.What();
+    }
+    catch( const std::exception& e )
+    {
+        problem = wxString::FromUTF8( e.what() );
+    }
+    catch( ... )
+    {
+        problem = wxS( "unknown error" );
+    }
+
+    if( !problem.IsEmpty() )
+    {
+        wxLogTrace( traceEditJournal, wxS( "Journal hook failed: %s" ), problem );
+        aJournal.reset();
+    }
+    else if( aJournal && !aJournal->m_failureReported && aJournal->FailureCount() > 0 )
+    {
+        aJournal->m_failureReported = true;
+        problem = aJournal->LastError();
+    }
+
+    if( !problem.IsEmpty() && aFrame )
+    {
+        aFrame->ShowInfoBarWarning( wxString::Format( _( "The edit journal could not record changes (%s). "
+                                                         "Replay of this session may be incomplete." ),
+                                                      problem ) );
+    }
 }
 
 
@@ -455,10 +579,33 @@ void EDIT_JOURNAL::writerLoop()
         m_writing = true;
         lock.unlock();
 
-        write( *record );
+        bool ok = false;
+
+        try
+        {
+            ok = write( *record );
+        }
+        catch( const std::exception& e )
+        {
+            // An exception escaping this thread would terminate KiCad.
+            std::lock_guard<std::mutex> errLock( m_mutex );
+            m_lastError = e.what();
+        }
 
         lock.lock();
         m_writing = false;
+
+        if( !ok )
+        {
+            m_failures++;
+
+            // While closing, do not keep the UI waiting on a journal that cannot be written.
+            if( m_stop )
+            {
+                m_failures += m_queue.size();
+                m_queue.clear();
+            }
+        }
 
         if( m_queue.size() < BACKLOG_WARNING / 2 )
             m_backlogWarned = false;
@@ -484,7 +631,8 @@ bool EDIT_JOURNAL::sameAsLastSnapshot( const RECORD& aRecord )
     if( sqlite3_step( last ) == SQLITE_ROW )
     {
         lastId = sqlite3_column_int64( last, 0 );
-        lastIsSnapshot = std::string( (const char*) sqlite3_column_text( last, 1 ) ) == "snapshot";
+        const char* kind = (const char*) sqlite3_column_text( last, 1 );
+        lastIsSnapshot = kind && std::string( kind ) == "snapshot";
     }
 
     sqlite3_finalize( last );
@@ -499,9 +647,11 @@ bool EDIT_JOURNAL::sameAsLastSnapshot( const RECORD& aRecord )
 
     while( sqlite3_step( files ) == SQLITE_ROW )
     {
+        const char* name = (const char*) sqlite3_column_text( files, 0 );
         const char* data = (const char*) sqlite3_column_blob( files, 1 );
-        previous[(const char*) sqlite3_column_text( files, 0 )] =
-                std::string( data ? data : "", (size_t) sqlite3_column_bytes( files, 1 ) );
+
+        if( name )
+            previous[name] = std::string( data ? data : "", (size_t) sqlite3_column_bytes( files, 1 ) );
     }
 
     sqlite3_finalize( files );
@@ -526,16 +676,42 @@ bool EDIT_JOURNAL::write( const RECORD& aRecord )
     if( aRecord.kind == KIND::SNAPSHOT && sameAsLastSnapshot( aRecord ) )
         return true;
 
+    // Each attempt already waits out the busy timeout; retry a lock held elsewhere a few times
+    // unless the journal is closing.
+    for( int attempt = 0;; ++attempt )
+    {
+        int code = SQLITE_OK;
+
+        if( writeOnce( aRecord, &code ) )
+            return true;
+
+        bool stopping = false;
+
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            m_lastError = sqlite3_errstr( code );
+            stopping = m_stop;
+        }
+
+        if( stopping || attempt >= 2 || ( code != SQLITE_BUSY && code != SQLITE_LOCKED ) )
+            return false;
+    }
+}
+
+
+bool EDIT_JOURNAL::writeOnce( const RECORD& aRecord, int* aErrorCode )
+{
     auto bindOptional = []( sqlite3_stmt* aStmt, int aIdx, const std::optional<std::string>& aValue )
     {
         if( aValue )
-            sqlite3_bind_text( aStmt, aIdx, aValue->c_str(), (int) aValue->size(), SQLITE_STATIC );
+            sqlite3_bind_text64( aStmt, aIdx, aValue->c_str(), aValue->size(), SQLITE_STATIC, SQLITE_UTF8 );
         else
             sqlite3_bind_null( aStmt, aIdx );
     };
 
     auto fail = [&]( const char* aWhat )
     {
+        *aErrorCode = sqlite3_extended_errcode( m_db ) & 0xFF;
         wxLogTrace( traceEditJournal, wxS( "Journal write failed (%s): %s" ), aWhat, sqlite3_errmsg( m_db ) );
         sqlite3_exec( m_db, "ROLLBACK", nullptr, nullptr, nullptr );
         return false;
@@ -603,7 +779,7 @@ bool EDIT_JOURNAL::write( const RECORD& aRecord )
         sqlite3_clear_bindings( sn );
         sqlite3_bind_int64( sn, 1, eventId );
         sqlite3_bind_text( sn, 2, file.c_str(), (int) file.size(), SQLITE_STATIC );
-        sqlite3_bind_blob( sn, 3, content.data(), (int) content.size(), SQLITE_STATIC );
+        sqlite3_bind_blob64( sn, 3, content.data(), content.size(), SQLITE_STATIC );
 
         if( sqlite3_step( sn ) != SQLITE_DONE )
             return fail( "snapshot" );
@@ -611,6 +787,11 @@ bool EDIT_JOURNAL::write( const RECORD& aRecord )
 
     if( sqlite3_exec( m_db, "COMMIT", nullptr, nullptr, nullptr ) != SQLITE_OK )
         return fail( "commit" );
+
+    // Saves are natural sync points: fold the log into the journal file, so the file alone is
+    // complete even if KiCad later exits without closing it.
+    if( aRecord.kind == KIND::SNAPSHOT )
+        sqlite3_wal_checkpoint_v2( m_db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr );
 
     std::lock_guard<std::mutex> lock( m_mutex );
     m_seqToId[aRecord.seq] = eventId;
