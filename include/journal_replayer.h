@@ -24,6 +24,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -32,6 +33,7 @@
 #include <wx/string.h>
 
 #include <edit_journal.h>
+#include <kiid.h>
 
 struct sqlite3;
 
@@ -57,6 +59,22 @@ struct JOURNAL_ITEM_STATE
     std::string                kiid;
     std::optional<std::string> state;
 };
+
+
+/// The member KIIDs listed in a group's (or generator's) formatted state, "(members ...)".
+std::vector<KIID> JournalGroupMembers( const std::string& aState );
+
+/**
+ * Where replay output for a file keyed aKey (relative to the project) goes inside aOutputDir.
+ * @return false if the key would land outside aOutputDir (absolute paths, "..").
+ */
+bool JournalOutputPath( const wxString& aOutputDir, const std::string& aKey, wxString* aPath );
+
+/// True if the two paths name the same file or folder once normalized.
+bool JournalSamePath( const wxString& aPathA, const wxString& aPathB );
+
+/// Write aContent to aPath through a temporary file, so a failed write never truncates it.
+bool JournalWriteFile( const wxString& aPath, const std::string& aContent );
 
 
 /**
@@ -120,7 +138,16 @@ public:
     /// One line per event for listings: id, local time, kind, label and the referenced commit.
     static wxString DescribeEvent( const JOURNAL_EVENT& aEvent );
 
-    void ClearKeyframes() { m_keyframes.clear(); }
+    void ClearKeyframes()
+    {
+        m_keyframes.clear();
+        m_keyframeBytes = 0;
+    }
+
+    size_t KeyframeCount() const { return m_keyframes.size(); }
+
+    /// Upper bound for the design copies kept as keyframes (default 256 MB).
+    void SetKeyframeBudget( size_t aBytes ) { m_keyframeBudget = aBytes; }
 
 private:
     struct CHANGE
@@ -134,6 +161,8 @@ private:
 
     std::vector<CHANGE> loadChanges( int64_t aEventId );
     bool                applyEvent( int aIndex );
+    bool                isAnchor( int aIndex );
+    void                storeKeyframe( int aIndex, JOURNAL_FILES aState );
 
 private:
     EDIT_JOURNAL::EDITOR             m_editor;
@@ -142,6 +171,10 @@ private:
     std::vector<JOURNAL_EVENT>       m_events;
     std::unordered_map<int64_t, int> m_indexById;
     std::map<int, JOURNAL_FILES>     m_keyframes;
+    size_t                           m_keyframeBytes = 0;
+    size_t                           m_keyframeBudget = 256 * 1024 * 1024;
+    std::set<int>                    m_emptySnapshots;
+    bool                             m_readError = false;
     int                              m_position = -1;
     int                              m_lastAnchor = -1;
 };

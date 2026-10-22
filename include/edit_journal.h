@@ -23,9 +23,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -38,6 +40,7 @@
 
 struct sqlite3;
 struct sqlite3_stmt;
+class EDA_BASE_FRAME;
 
 extern const wxChar* const traceEditJournal;
 
@@ -73,9 +76,14 @@ public:
         SCH
     };
 
-    /// Sequence numbers identify events within one EDIT_JOURNAL session.  They let undo and
-    /// redo events refer to the commit they reverse before the database has assigned its id.
+    /// Sequence numbers identify queued events.  They let undo and redo events refer to the
+    /// commit they reverse before the database has assigned its id.  They are unique for the
+    /// whole process, so a tag left on an undo command by an earlier journal instance can never
+    /// name an event of a later one.
     using SEQ = uint64_t;
+
+    /// Tag for an undo command whose commit had nothing to journal (e.g. a zone refill).
+    static constexpr SEQ NOTHING_JOURNALED = 0;
 
     static constexpr int SCHEMA_VERSION = 1;
 
@@ -117,6 +125,10 @@ public:
     /// Drain the queue, stop the writer and close the database.
     void Close();
 
+    /// How long one write waits for a lock held by another connection (default 5 s).  Applies
+    /// from the next Open().
+    void SetBusyTimeout( int aMilliseconds ) { m_busyTimeoutMs = aMilliseconds; }
+
     bool            IsOpen() const { return m_db != nullptr; }
     const wxString& GetPath() const { return m_path; }
     EDITOR          GetEditor() const { return m_editor; }
@@ -131,8 +143,31 @@ public:
      */
     SEQ LogSnapshot( const wxString& aLabel, std::vector<std::pair<std::string, std::string>> aFiles );
 
-    /// Block until every queued record has been written.
-    void Flush();
+    /**
+     * Log the undo (in reverse) or redo (in order) of an undo command tagged with aTags.
+     * @return false when the tags cannot be resolved in this journal: the command is untagged
+     *         (made before the journal was opened, or outside the commit system) or was tagged
+     *         by an earlier journal.  The caller should then log a snapshot so replay stays
+     *         anchored to the real design.
+     */
+    bool LogUndoRedo( const wxString& aLabel, const std::vector<SEQ>& aTags, bool aIsRedo );
+
+    /// Block until every queued record has been written, or aTimeoutMs elapses.
+    /// @return true if the queue drained.
+    bool Flush( int aTimeoutMs = 10000 );
+
+    /// Events dropped because they could not be written (disk full, locked, read-only...).
+    size_t   FailureCount() const;
+    wxString LastError() const;
+
+    /**
+     * Run an editor hook.  Hooks run inside commit, undo and file code, so nothing may escape
+     * them: if aHook throws, aJournal is closed (recording stops for the session).  Either way,
+     * the first failure of a journal, including write failures reported by the writer thread,
+     * is shown on aFrame's info bar.
+     */
+    static void RunHook( std::unique_ptr<EDIT_JOURNAL>& aJournal, EDA_BASE_FRAME* aFrame,
+                         const std::function<void()>& aHook );
 
     size_t PendingCount() const;
 
@@ -162,6 +197,7 @@ private:
     SEQ  enqueue( std::unique_ptr<RECORD> aRecord );
     void writerLoop();
     bool write( const RECORD& aRecord );
+    bool writeOnce( const RECORD& aRecord, int* aErrorCode );
     bool sameAsLastSnapshot( const RECORD& aRecord );
     bool initSchema();
     bool prepareStatements();
@@ -185,7 +221,13 @@ private:
     bool                                m_stop = false;
     bool                                m_writing = false;
     bool                                m_backlogWarned = false;
-    SEQ                                 m_nextSeq = 1;
+    SEQ                                 m_firstSeq = 0; ///< first sequence number of this Open()
+    int                                 m_busyTimeoutMs = 5000;
+    size_t                              m_failures = 0;
+    bool                                m_failureReported = false;
+    std::string                         m_lastError;
     std::unordered_map<SEQ, int64_t>    m_seqToId;
     std::thread                         m_writer;
+
+    static std::atomic<SEQ> s_nextSeq;
 };
