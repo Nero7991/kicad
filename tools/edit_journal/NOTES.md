@@ -309,6 +309,23 @@ Measured (`EditJournal/DeltaSnapshotsStaySmall`, 1 MB of board-like text, 21 sav
 between each): full copy 185,765 bytes, 20 deltas 3,523 bytes in total, largest 197 bytes.
 Before: 21 x 1,048,606 = 22 MB.
 
+GUI check (2026-10-22, Xvfb, `demos/stickhub`, two sessions per editor on the same project):
+
+| | Board (1.04 MB) | Schematic (0.42 MB) |
+|---|---|---|
+| first snapshot (full) | 186,145 bytes | 44,021 bytes |
+| each save | 104 bytes | 150 / 159 bytes |
+| reopen of the saved design | 277 bytes (delta) | nothing stored |
+| journal after 2 sessions | 2.0 MB | 86 KB |
+| schema 1, one session | 2.7 MB | 0.7 MB |
+
+The board journal is dominated by the two "delete all" commits (about 0.7 MB of item text each);
+commit rows are not compressed. The board reopen delta is item order only: the board as loaded
+lists the same items (sorted token sets equal) in another order than the in-memory board at
+save, so the text dedupe does not match. Replay to the end of each board session matched the
+saved board (fills stripped, `nonfill_diff=0`); schematic replay matched the following save
+and the final file (`diff=0`, wires 470 -> 471 -> 472). Video export ran for both.
+
 Test trap: a wrong-base test built from single-byte runs (`"aaa...1"` against `"aaa...0"`)
 decodes correctly against either base, because every match lies inside the run. The test needs
 a base that shares no content with the real one.
