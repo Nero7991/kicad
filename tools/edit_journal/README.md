@@ -40,8 +40,13 @@ While enabled, the board and schematic editors write `<project>.kicad_journal` n
 - a full snapshot of the design when it is opened and each time it is saved.
 
 Writes happen on a background thread, one transaction per event, so the editor is not slowed
-down and a crash loses at most the event being written. The journal is not copied into the
-project's local history (`.history`).
+down and a crash loses at most the event being written. If the journal cannot be written (disk
+full, file locked by another program), the editor shows a warning on its info bar; your design
+is never affected. The journal is not copied into the project's local history (`.history`).
+
+While an editor has the journal open, SQLite keeps recent events in `<project>.kicad_journal-wal`
+next to it; copy both files if you copy the journal then. Saving and closing the editor fold the
+log back into the `.kicad_journal` file.
 
 ## Replaying in the editor
 
@@ -55,8 +60,10 @@ The replay window works on a private copy of the design; the open document is ne
 - Play replays at the selected speed (1 to 30 events per second) or at the recorded pace, with
   idle gaps capped at 2 seconds.
 - **Export Video** writes an MP4 of the whole history or up to the current event. Choose
-  **Canvas** to record what the window shows (zoom, layer visibility, colors) or **Offscreen**
-  for a fixed full-design view rendered at the requested size.
+  **Canvas** to record what the window shows (zoom, the editor's layer visibility and colors) or
+  **Offscreen** for a fixed full-design view rendered at the requested size.
+- The window is independent of the editor: editing continues while it is open, and it closes
+  when the editor closes or opens another project.
 
 ## Command line
 
@@ -83,10 +90,17 @@ The replay window works on a private copy of the design; the open document is ne
 | `--no-refill` | Board only: skip zone refill (faster) |
 | `--sheet FILE` | Schematic only: sheet file to render, `/` for the root sheet |
 
+Replay output never replaces the project's own files: `pcb replay -o` refuses the project's
+board and `sch replay -o` refuses the project folder. Sheets stored outside the project folder
+are skipped with a warning rather than written outside the output folder.
+
 ## Limitations
 
-- Changes that bypass the commit system (board setup and net class edits stored in the project
-  file, and commits made with "skip undo") are only captured by the next save snapshot.
+- Edits made outside the normal commit system (Board Setup, Edit Track & Via Properties, net
+  renames, action plugins, sheet relinking, page and schematic setup) are captured as full
+  snapshots when they happen. Settings stored only in the project file are captured when that
+  file is written to disk.
+- The replay window never shows the ratsnest.
 - Zones are refilled during replay. The refilled polygons can differ slightly from fills
   stored in an older file even when the outlines are identical.
 - Schematic videos show one sheet at a time.
@@ -99,3 +113,14 @@ The replay window works on a private copy of the design; the open document is ne
         build/docker/qa/tests/common/qa_common --run_test='EditJournal*' && \
         build/docker/qa/tests/pcbnew/qa_pcbnew --run_test='PcbEditJournal*' && \
         build/docker/qa/tests/eeschema/qa_eeschema --run_test='SchEditJournal*'"
+
+The command-line cases (hostile file names, ffmpeg failures, argument bounds, output
+containment) are in `qa/tests/cli/test_replay.py`:
+
+    docker run --rm --init -v $PWD:$PWD -w $PWD/qa/tests/cli -e KICAD_RUN_FROM_BUILD_DIR=1 \
+        -e KICAD_CLI=$PWD/build/docker/kicad/kicad-cli kicad-ej-build \
+        python3 -m pytest -q -p no:cacheprovider test_replay.py
+
+For memory errors, configure a second tree with `-DCMAKE_BUILD_TYPE=Debug
+-DKICAD_SANITIZE_ADDRESS=ON` and run the same unit tests with
+`ASAN_OPTIONS=detect_leaks=0`.

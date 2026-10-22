@@ -44,6 +44,9 @@ into the `common` static library.
    command (`SCHEMATIC::RecalculateConnections(..., lastChangeList)`), not to the commit's
    local list. The hook therefore journals the top undo command, which `SaveCopyInUndoList(...,
    aAppend=false)` always creates fresh for this commit.
+   **WITHDRAWN 2026-10-21:** wrong. `aLastChangeList` is only read; cleanup stages its changes
+   on the commit being pushed after the undo entry was stored, and `clear()` drops them. See
+   "Review corrections (2026-10-21)" below.
 3. Undo/redo: one-line calls after the command is popped, in the five functions above.
    Undo and redo events are written one row per referenced commit (an undo command can hold
    several commits through `APPEND_UNDO`): undo in reverse order, redo in forward order.
@@ -177,3 +180,104 @@ Each entry overrides the matching statement above or in the design doc. Root-cau
 
 Crash test (`kill -9` of pcbnew mid-session): `PRAGMA integrity_check` ok, all committed events
 present, replay ok.
+
+## Review corrections (2026-10-21)
+
+An adversarial review of the whole feature found the problems below; each is fixed and has a
+regression test. Root causes and the procedure are in
+`docs/debugging/2026-10-21_journal-adversarial-review.md`.
+
+Hooks and capture:
+- **Schematic connectivity cleanup was never journaled** (withdraws hook note 2 above). The hook
+  now runs before cleanup; cleanup runs on its own local `SCH_COMMIT` (as the undo path already
+  did) and is journaled as a separate, untagged "Clean Up Connections" commit, after commits
+  and after undo/redo. KiCad's own undo does not revert cleanup either, so the replayed state
+  follows the editor.
+- **"Update PCB from Schematic" was not journaled** whenever it added footprints: it pushes with
+  `ZONE_FILL_OP`, which the hook skipped. The flag is no longer skipped; changes whose before
+  and after are identical (fill-only, since fills are stripped) are dropped instead.
+- **Footprint child deletes** (text, graphics, pads) recorded the footprint without the child as
+  the before-state. The child image is now put back.
+- **Mandatory field KIIDs**: every footprint before-state came from a clone, whose Reference,
+  Value, Datasheet and Description fields get new KIIDs. They are now given the live
+  footprint's KIIDs.
+- **Generators (tuning patterns)** were treated as plain items: deletes lost their members and
+  replay stripped members, so patterns vanished from saved replays. Any `PCB_GROUP` subclass is
+  now handled as a group.
+- **Undo tags restart**: sequence numbers were per journal instance, so a tag left on an undo
+  command could name a later instance's commit. They are now process-wide. An undo whose tags
+  cannot be resolved (made before the journal opened, before a Save As, or outside the commit
+  system) logs a resync snapshot after the undo. Commits with nothing to journal are tagged
+  `NOTHING_JOURNALED` so their undo does not trigger a resync.
+- Undo hooks in pcbnew moved after `PutDataInPreviousState` (so a resync snapshot shows the
+  result); the schematic side has `OnEditFinished` after it, because its cleanup runs inside.
+- **Paths that pop the undo list without the undo hook**: Backspace while drawing, cancelled
+  footprint placement. Hooked.
+- **Edits outside the commit system** now log a snapshot: Edit Track & Via Properties, net
+  rename in the net inspector, Board Setup, action plugins, schematic sheet file relink, top-level
+  sheets from the hierarchy pane, Page Settings, Schematic Setup, and any commit or undo that
+  creates, deletes or relinks a sheet.
+- **File > New / schematic import** kept logging into the previous project's journal. Every hook
+  now checks that the journal belongs to the frame's current project and that recording is
+  still enabled; otherwise it closes the journal.
+- **Exceptions**: every hook runs inside `EDIT_JOURNAL::RunHook`, which catches everything,
+  closes the journal and shows an info bar. The writer thread catches exceptions too.
+- **Write failures** (lock held elsewhere, disk full) are counted and shown once on the editor's
+  info bar; locked writes retry, and closing abandons the queue after the first failure so the
+  UI never waits on every queued record.
+- **Quit without destroying the frame**: KiCad can exit before the editor frame is destroyed, so
+  the journal was never closed and the `-wal` file stayed beside it. `doCloseWindow` now closes
+  it; saves also checkpoint the log into the journal file.
+
+Replay:
+- **Use-after-free in the replay window**: the board's connectivity kept deleted items (the
+  "hidden" ratsnest was not hidden: board visibility setters do nothing without a project).
+  The applier now keeps connectivity in sync and the window hides the ratsnest on the view.
+  Schematic replay freed grouped items without unlinking them from their group; fixed, and
+  group membership is rebuilt from the groups' member lists.
+- **The replay canvas was bound to the live editor** through its parent window: it reset the
+  editor's tools on every schematic step and wrote its view state. The replay window is now a
+  top-level frame with its own display options; the editor closes it (and releases its model
+  at once) when it closes or opens another project.
+- **Project switches**: `SETTINGS_MANAGER::LoadProject( aSetActive )` unloads the first loaded
+  project, which can be the replay's private project. Replay windows are closed before the
+  editor loads another project. The applier also refuses to fall back to the active project
+  (`EESCHEMA_HELPERS::LoadSchematic` would hand back, and later free, the open schematic).
+- Each schematic snapshot loads into a fresh folder and project: a failed load keeps the current
+  state, stale sheet files never leak into a later state, and project settings are reread.
+- Sheets outside the project folder (`../shared/x.kicad_sch`) replay inside the private work
+  folder; absolute sheet paths are skipped. Deleted sub-sheets are kept aside so undo restores
+  their content. New sheet files resolve from the parent sheet's folder.
+- The temp folder is created with `mkdtemp` (private, unpredictable).
+- Applying a state that does not parse keeps the item (both editors); reads that fail are
+  reported instead of replaying a partial event; snapshots without files are not anchors;
+  keyframes are capped at 256 MB.
+- Before-states of changed symbols carry their own library definition ("Update Symbols from
+  Library" replaces the screen's under the same name).
+
+Video and CLI:
+- **ffmpeg was started through a shell** (`popen`) with the file name in quotes: `$()` and
+  backticks in a name ran commands, and a stray quote or an ffmpeg failure killed KiCad with
+  SIGPIPE. It is now started with `posix_spawnp` and an argument list (`file:` prefix), and
+  SIGPIPE is ignored during export; failures end the export with an error.
+- **`sch replay --output`** joined snapshot keys to the output folder unchecked and overwrote a
+  real sheet outside it. Keys are now resolved component by component and must stay inside;
+  the project folder itself is refused, as is the project's own board for `pcb replay -o`.
+  Output files are written through a temporary file.
+- `--fps` 1..240, `--size` sides 16..8192, `--events-per-second` 0.1..1000 (NaN rejected).
+  Renderer exceptions become an error exit instead of terminating.
+- GUI export: the overwrite prompt now covers the name with `.mp4` appended; a failed or
+  cancelled export removes the partial file; exceptions are caught.
+
+Measured on this build: all journal tests pass in RelWithDebInfo and under ASan (Debug); the
+benchmark timing limits apply to optimized builds only.
+
+Not fixed (known limitations):
+- Changes made through dialogs that edit the project file without saving it (net classes in
+  Board Setup) reach the snapshot only when the project file is written to disk.
+- A generator's `(name ...)` is not restored by KiCad's own loader, so it does not replay.
+- Two KiCad instances editing the same project (lock warning bypassed) write interleaved event
+  streams that replay as one.
+- The schematic offscreen renderer resolves fields against the root sheet path, so references
+  on sub-sheets can render as "?".
+
