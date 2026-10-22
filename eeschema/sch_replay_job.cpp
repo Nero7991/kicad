@@ -30,12 +30,13 @@
 #include <jobs/job_replay.h>
 #include <journal_replayer.h>
 #include <journal_video.h>
+#include <ki_exception.h>
 #include <reporter.h>
 #include <sch_journal_applier.h>
 #include <sch_replay_renderer.h>
 
 
-int RunSchReplayJob( JOB* aJob, REPORTER* aReporter )
+static int runSchReplayJob( JOB* aJob, REPORTER* aReporter )
 {
     JOB_REPLAY* job = dynamic_cast<JOB_REPLAY*>( aJob );
 
@@ -86,6 +87,15 @@ int RunSchReplayJob( JOB* aJob, REPORTER* aReporter )
         }
     }
 
+    // The project folder holds the real design; replay output must never replace it.
+    if( !job->m_outputPath.IsEmpty()
+        && JournalSamePath( job->m_outputPath, wxFileName( job->m_journalPath ).GetPath() ) )
+    {
+        aReporter->Report( wxS( "The output folder is the project folder; choose another folder." ),
+                           RPT_SEVERITY_ERROR );
+        return CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT;
+    }
+
     SCH_JOURNAL_APPLIER applier;
     replayer.SetApplier( &applier );
 
@@ -94,17 +104,25 @@ int RunSchReplayJob( JOB* aJob, REPORTER* aReporter )
         if( !replayer.SeekTo( target ) )
             aReporter->Report( wxS( "Some events did not apply cleanly." ), RPT_SEVERITY_WARNING );
 
-        // A schematic is several files; --output names the directory that receives them.
+        // A schematic is several files; --output names the directory that receives them.  Never
+        // write outside it (sheets stored outside the project are skipped).
         for( const auto& [key, content] : applier.SaveState() )
         {
-            wxFileName fn( job->m_outputPath + wxFileName::GetPathSeparator() + wxString::FromUTF8( key ) );
-            wxFileName::Mkdir( fn.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL );
+            wxString path;
 
-            wxFFile file( fn.GetFullPath(), wxS( "wb" ) );
-
-            if( !file.IsOpened() || !file.Write( content.data(), content.size() ) )
+            if( !JournalOutputPath( job->m_outputPath, key, &path ) )
             {
-                aReporter->Report( wxString::Format( wxS( "Cannot write %s" ), fn.GetFullPath() ), RPT_SEVERITY_ERROR );
+                aReporter->Report( wxString::Format( wxS( "Skipped %s: it is outside the output folder." ),
+                                                     wxString::FromUTF8( key ) ),
+                                   RPT_SEVERITY_WARNING );
+                continue;
+            }
+
+            wxFileName::Mkdir( wxFileName( path ).GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL );
+
+            if( !JournalWriteFile( path, content ) )
+            {
+                aReporter->Report( wxString::Format( wxS( "Cannot write %s" ), path ), RPT_SEVERITY_ERROR );
                 return CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT;
             }
         }
@@ -153,4 +171,23 @@ int RunSchReplayJob( JOB* aJob, REPORTER* aReporter )
     }
 
     return CLI::EXIT_CODES::SUCCESS;
+}
+
+
+int RunSchReplayJob( JOB* aJob, REPORTER* aReporter )
+{
+    try
+    {
+        return runSchReplayJob( aJob, aReporter );
+    }
+    catch( const std::exception& e )
+    {
+        aReporter->Report( wxString::Format( wxS( "Replay failed: %s" ), e.what() ), RPT_SEVERITY_ERROR );
+    }
+    catch( const IO_ERROR& e )
+    {
+        aReporter->Report( wxString::Format( wxS( "Replay failed: %s" ), e.What() ), RPT_SEVERITY_ERROR );
+    }
+
+    return CLI::EXIT_CODES::ERR_UNKNOWN;
 }

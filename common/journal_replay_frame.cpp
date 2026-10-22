@@ -24,13 +24,16 @@
 #include <journal_replay_frame.h>
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
+#include <set>
 
 #include <wx/button.h>
 #include <wx/checkbox.h>
 #include <wx/choice.h>
 #include <wx/datetime.h>
 #include <wx/dialog.h>
+#include <wx/filename.h>
 #include <wx/filepicker.h>
 #include <wx/listctrl.h>
 #include <wx/msgdlg.h>
@@ -43,6 +46,7 @@
 #include <wx/stattext.h>
 
 #include <class_draw_panel_gal.h>
+#include <eda_draw_frame.h>
 #include <gal/color4d.h>
 #include <gal/painter.h>
 #include <view/view.h>
@@ -226,13 +230,29 @@ private:
 };
 
 
-JOURNAL_REPLAY_FRAME::JOURNAL_REPLAY_FRAME( wxWindow* aParent, const wxString& aTitle, EDIT_JOURNAL::EDITOR aEditor ) :
-        wxFrame( aParent, wxID_ANY, aTitle, wxDefaultPosition, wxSize( 1200, 800 ),
-                 wxDEFAULT_FRAME_STYLE | wxFRAME_FLOAT_ON_PARENT ),
+namespace
+{
+std::set<JOURNAL_REPLAY_FRAME*> s_replayFrames;
+}
+
+
+JOURNAL_REPLAY_FRAME::JOURNAL_REPLAY_FRAME( EDA_DRAW_FRAME* aOwner, const wxString& aTitle,
+                                            EDIT_JOURNAL::EDITOR aEditor ) :
+        wxFrame( nullptr, wxID_ANY, aTitle, wxDefaultPosition, wxSize( 1200, 800 ), wxDEFAULT_FRAME_STYLE ),
+        m_owner( aOwner ),
         m_replayer( aEditor ),
         m_playTimer( this ),
         m_highlightTimer( this )
 {
+    if( aOwner )
+    {
+        const KIGFX::GAL_DISPLAY_OPTIONS& editorOptions = aOwner->GetGalDisplayOptions();
+        m_displayOptions.antialiasing_mode = editorOptions.antialiasing_mode;
+        m_displayOptions.m_scaleFactor = editorOptions.m_scaleFactor;
+        SetPosition( aOwner->GetPosition() + wxPoint( 40, 40 ) );
+    }
+
+    s_replayFrames.insert( this );
     Bind( wxEVT_TIMER, &JOURNAL_REPLAY_FRAME::onTimer, this, m_playTimer.GetId() );
     Bind( wxEVT_TIMER, &JOURNAL_REPLAY_FRAME::onHighlightTimer, this, m_highlightTimer.GetId() );
 }
@@ -240,8 +260,55 @@ JOURNAL_REPLAY_FRAME::JOURNAL_REPLAY_FRAME( wxWindow* aParent, const wxString& a
 
 JOURNAL_REPLAY_FRAME::~JOURNAL_REPLAY_FRAME()
 {
+    s_replayFrames.erase( this );
     m_playTimer.Stop();
     m_highlightTimer.Stop();
+}
+
+
+void JOURNAL_REPLAY_FRAME::CloseFor( wxWindow* aOwner )
+{
+    for( JOURNAL_REPLAY_FRAME* frame : s_replayFrames )
+    {
+        if( frame->m_owner != aOwner )
+            continue;
+
+        frame->m_owner = nullptr;
+        frame->stopPlayback();
+        frame->m_highlightTimer.Stop();
+        frame->clearCanvas();
+        frame->m_replayer.SetApplier( nullptr );
+        frame->m_replayer.Close();
+        frame->releaseModel();
+        frame->Hide();
+        frame->Destroy();
+    }
+}
+
+
+void JOURNAL_REPLAY_FRAME::zoomToFit( const BOX2I& aBox )
+{
+    if( !m_canvas || aBox.GetWidth() <= 0 || aBox.GetHeight() <= 0 )
+        return;
+
+    KIGFX::VIEW* view = m_canvas->GetView();
+    wxSize       client = m_canvas->GetClientSize();
+
+    if( client.x <= 0 || client.y <= 0 )
+        return;
+
+    BOX2I box = aBox;
+    box.Inflate( std::max( box.GetWidth(), box.GetHeight() ) / 20 );
+
+    view->SetScale( 1.0 );
+    VECTOR2D screen = view->ToWorld( VECTOR2D( client.x, client.y ), false );
+    VECTOR2D size( box.GetWidth(), box.GetHeight() );
+    double   scale = view->GetScale() / std::max( std::fabs( size.x / screen.x ), std::fabs( size.y / screen.y ) );
+
+    if( std::isfinite( scale ) && scale > 0 )
+        view->SetScale( scale );
+
+    view->SetCenter( box.Centre() );
 }
 
 
@@ -584,7 +651,18 @@ void JOURNAL_REPLAY_FRAME::onExportVideo( wxCommandEvent& aEvent )
     options.path = file->GetPath();
 
     if( !options.path.Lower().EndsWith( wxS( ".mp4" ) ) )
+    {
         options.path += wxS( ".mp4" );
+
+        // The picker only asked about the name as typed.
+        if( wxFileName::FileExists( options.path )
+            && wxMessageBox( wxString::Format( _( "%s already exists.  Replace it?" ), options.path ),
+                             _( "Export Video" ), wxYES_NO | wxICON_QUESTION, this )
+                       != wxYES )
+        {
+            return;
+        }
+    }
 
     options.width = width->GetValue() & ~1;
     options.height = height->GetValue() & ~1;
@@ -628,17 +706,31 @@ void JOURNAL_REPLAY_FRAME::onExportVideo( wxCommandEvent& aEvent )
                                wxPD_APP_MODAL | wxPD_CAN_ABORT | wxPD_ELAPSED_TIME | wxPD_REMAINING_TIME );
 
     wxString message;
-    bool     ok = ExportJournalVideo(
-            m_replayer, *source, options,
-            [&]( int aDone, int aTotal )
-            {
-                int value = aTotal ? 1000 * aDone / aTotal : 1000;
-                return progress.Update( std::min( value, 999 ) );
-            },
-            &message );
+    bool     ok = false;
+
+    try
+    {
+        ok = ExportJournalVideo(
+                m_replayer, *source, options,
+                [&]( int aDone, int aTotal )
+                {
+                    int value = aTotal ? 1000 * aDone / aTotal : 1000;
+                    return progress.Update( std::min( value, 999 ) );
+                },
+                &message );
+    }
+    catch( const std::exception& e )
+    {
+        // E.g. no memory for a frame of this size.
+        message = wxString::Format( _( "Video export failed: %s" ), e.what() );
+    }
 
     progress.Hide();
     source.reset();
+
+    // A cancelled or failed export leaves an unplayable file.
+    if( !ok && wxFileName::FileExists( options.path ) )
+        wxRemoveFile( options.path );
 
     // Put the window back where the user was.
     SeekTo( returnTo );

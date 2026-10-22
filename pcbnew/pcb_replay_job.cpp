@@ -24,6 +24,7 @@
 #include <pcb_replay_job.h>
 
 #include <wx/ffile.h>
+#include <wx/filename.h>
 
 #include <cli/exit_codes.h>
 #include <jobs/job_replay.h>
@@ -32,10 +33,12 @@
 #include <pcb_edit_journal.h>
 #include <pcb_journal_applier.h>
 #include <pcb_replay_renderer.h>
+#include <ki_exception.h>
 #include <reporter.h>
+#include <wildcards_and_files_ext.h>
 
 
-int RunPcbReplayJob( JOB* aJob, REPORTER* aReporter )
+static int runPcbReplayJob( JOB* aJob, REPORTER* aReporter )
 {
     JOB_REPLAY* job = dynamic_cast<JOB_REPLAY*>( aJob );
 
@@ -86,6 +89,20 @@ int RunPcbReplayJob( JOB* aJob, REPORTER* aReporter )
         }
     }
 
+    // Never replace the project's own board with a replayed one.
+    if( !job->m_outputPath.IsEmpty() )
+    {
+        wxFileName projectBoard( job->m_journalPath );
+        projectBoard.SetExt( FILEEXT::KiCadPcbFileExtension );
+
+        if( JournalSamePath( job->m_outputPath, projectBoard.GetFullPath() ) )
+        {
+            aReporter->Report( wxS( "The output file is the project's board; choose another file name." ),
+                               RPT_SEVERITY_ERROR );
+            return CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT;
+        }
+    }
+
     PCB_JOURNAL_APPLIER applier;
     replayer.SetApplier( &applier );
 
@@ -98,9 +115,8 @@ int RunPcbReplayJob( JOB* aJob, REPORTER* aReporter )
             applier.RefillZones();
 
         std::string content = PCB_EDIT_JOURNAL::FormatBoard( applier.GetBoard() );
-        wxFFile     file( job->m_outputPath, wxS( "wb" ) );
 
-        if( !file.IsOpened() || !file.Write( content.data(), content.size() ) )
+        if( !JournalWriteFile( job->m_outputPath, content ) )
         {
             aReporter->Report( wxString::Format( wxS( "Cannot write %s" ), job->m_outputPath ), RPT_SEVERITY_ERROR );
             return CLI::EXIT_CODES::ERR_INVALID_OUTPUT_CONFLICT;
@@ -151,4 +167,23 @@ int RunPcbReplayJob( JOB* aJob, REPORTER* aReporter )
     }
 
     return CLI::EXIT_CODES::SUCCESS;
+}
+
+
+int RunPcbReplayJob( JOB* aJob, REPORTER* aReporter )
+{
+    try
+    {
+        return runPcbReplayJob( aJob, aReporter );
+    }
+    catch( const std::exception& e )
+    {
+        aReporter->Report( wxString::Format( wxS( "Replay failed: %s" ), e.what() ), RPT_SEVERITY_ERROR );
+    }
+    catch( const IO_ERROR& e )
+    {
+        aReporter->Report( wxString::Format( wxS( "Replay failed: %s" ), e.What() ), RPT_SEVERITY_ERROR );
+    }
+
+    return CLI::EXIT_CODES::ERR_UNKNOWN;
 }

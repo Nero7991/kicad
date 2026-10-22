@@ -29,9 +29,11 @@
 #include <wx/frame.h>
 #include <wx/timer.h>
 
+#include <gal/gal_display_options.h>
 #include <journal_replayer.h>
 #include <journal_video.h>
 
+class EDA_DRAW_FRAME;
 class EDA_DRAW_PANEL_GAL;
 class wxBitmapButton;
 class wxButton;
@@ -49,12 +51,20 @@ class JOURNAL_EVENT_LIST;
  * The base class owns the replayer, the timeline controls, the event list and video export.
  * Editor subclasses supply the canvas and put the replayed design on it.  Nothing here touches
  * the user's open design, and replay never writes to the journal.
+ *
+ * The window is deliberately not a child of the editor: a canvas looks up its owning editor
+ * through its parents, and a replay canvas bound to the live editor would reset its tools and
+ * write its view state.  The editor closes its replay windows with CloseFor().
  */
 class JOURNAL_REPLAY_FRAME : public wxFrame
 {
 public:
-    JOURNAL_REPLAY_FRAME( wxWindow* aParent, const wxString& aTitle, EDIT_JOURNAL::EDITOR aEditor );
+    JOURNAL_REPLAY_FRAME( EDA_DRAW_FRAME* aOwner, const wxString& aTitle, EDIT_JOURNAL::EDITOR aEditor );
     ~JOURNAL_REPLAY_FRAME() override;
+
+    /// Close every replay window opened from aOwner.  Called when the editor goes away or is
+    /// about to open another project; the replayed models are released immediately.
+    static void CloseFor( wxWindow* aOwner );
 
     /// Open the journal and show its last event.  @return false (with aError) on failure.
     bool OpenJournal( const wxString& aPath, wxString* aError );
@@ -71,6 +81,10 @@ protected:
     /// Build the controls around aCanvas.  Subclasses call this from their constructor.
     void finishLayout( EDA_DRAW_PANEL_GAL* aCanvas );
 
+    /// Show aBox (world units) with a 5% margin, measured against the canvas's client size
+    /// like the editors' Zoom to Fit (the GAL's own screen size can lag behind).
+    void zoomToFit( const BOX2I& aBox );
+
     virtual JOURNAL_APPLIER* applier() = 0;
 
     /// Drop every replayed item from the canvas; called before the replayer changes the model.
@@ -85,7 +99,14 @@ protected:
     /// Offscreen renderer for video export, sharing this window's replayed model.
     virtual std::unique_ptr<JOURNAL_FRAME_SOURCE> createOffscreenSource( int aWidth, int aHeight ) = 0;
 
+    /// Free the replayed model now (the window itself is destroyed later, on idle).  Needed
+    /// when it holds process-wide state such as a loaded project.
+    virtual void releaseModel() {}
+
     EDA_DRAW_PANEL_GAL* m_canvas = nullptr;
+
+    /// The replay canvas's own display options, so it never subscribes to the editor's.
+    KIGFX::GAL_DISPLAY_OPTIONS m_displayOptions;
 
 private:
     void onPlayPause( wxCommandEvent& aEvent );
@@ -105,6 +126,7 @@ private:
     friend class JOURNAL_EVENT_LIST;
     friend class CANVAS_CAPTURE_SOURCE;
 
+    wxWindow*        m_owner = nullptr;
     JOURNAL_REPLAYER m_replayer;
     bool             m_firstDisplay = true;
     bool             m_playing = false;
