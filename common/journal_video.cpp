@@ -27,8 +27,20 @@
 #include <cmath>
 #include <cstdlib>
 
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+#endif
+
 #include <cairo.h>
 #include <wx/datetime.h>
+#include <wx/dir.h>
 #include <wx/filename.h>
 #include <wx/log.h>
 
@@ -41,9 +53,91 @@ JOURNAL_VIDEO_WRITER::~JOURNAL_VIDEO_WRITER()
 }
 
 
+#ifndef _WIN32
+namespace
+{
+/// Start ffmpeg with aArgs, without a shell.  @return its pid, or -1.  aStdin receives the
+/// write end of a pipe to its standard input when not null.
+pid_t spawnFfmpeg( const std::vector<std::string>& aArgs, int* aStdin )
+{
+    std::vector<char*> argv;
+
+    for( const std::string& arg : aArgs )
+        argv.push_back( const_cast<char*>( arg.c_str() ) );
+
+    argv.push_back( nullptr );
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init( &actions );
+
+    int fds[2] = { -1, -1 };
+
+    if( aStdin )
+    {
+        if( pipe( fds ) != 0 )
+        {
+            posix_spawn_file_actions_destroy( &actions );
+            return -1;
+        }
+
+        // Neither end may leak into other processes KiCad starts.
+        fcntl( fds[0], F_SETFD, FD_CLOEXEC );
+        fcntl( fds[1], F_SETFD, FD_CLOEXEC );
+        posix_spawn_file_actions_adddup2( &actions, fds[0], STDIN_FILENO );
+    }
+    else
+    {
+        posix_spawn_file_actions_addopen( &actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0 );
+    }
+
+    posix_spawn_file_actions_addopen( &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0 );
+
+    if( !aStdin )
+        posix_spawn_file_actions_addopen( &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0 );
+
+    pid_t pid = -1;
+    int   rc = posix_spawnp( &pid, "ffmpeg", &actions, nullptr, argv.data(), environ );
+
+    posix_spawn_file_actions_destroy( &actions );
+
+    if( aStdin )
+    {
+        close( fds[0] );
+
+        if( rc != 0 )
+            close( fds[1] );
+        else
+            *aStdin = fds[1];
+    }
+
+    return rc == 0 ? pid : -1;
+}
+
+
+bool waitOk( pid_t aPid )
+{
+    int status = 0;
+
+    while( waitpid( aPid, &status, 0 ) < 0 )
+    {
+        if( errno != EINTR )
+            return false;
+    }
+
+    return WIFEXITED( status ) && WEXITSTATUS( status ) == 0;
+}
+} // namespace
+#endif
+
+
 bool JOURNAL_VIDEO_WRITER::FfmpegAvailable()
 {
-    return std::system( "ffmpeg -version > /dev/null 2>&1" ) == 0;
+#ifdef _WIN32
+    return std::system( "ffmpeg -version > NUL 2>&1" ) == 0;
+#else
+    pid_t pid = spawnFfmpeg( { "ffmpeg", "-version" }, nullptr );
+    return pid > 0 && waitOk( pid );
+#endif
 }
 
 
@@ -54,24 +148,71 @@ bool JOURNAL_VIDEO_WRITER::Open( const wxString& aPath, int aWidth, int aHeight,
     m_width = aWidth;
     m_height = aHeight;
     m_frames = 0;
+    m_pngDir.clear();
+
+    if( aWidth <= 0 || aHeight <= 0 || aFps <= 0 )
+        return false;
 
     if( FfmpegAvailable() )
     {
         // yuv420p, which every player accepts, needs even dimensions; callers round the size.
-        wxString cmd = wxString::Format( wxS( "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 "
-                                              "-s %dx%d -r %d -i - -c:v libx264 -pix_fmt yuv420p "
-                                              "-movflags +faststart \"%s\"" ),
-                                         aWidth, aHeight, aFps, aPath );
+#ifdef _WIN32
+        // No shell metacharacters can reach cmd.exe: refuse names that would need escaping.
+        if( aPath.find_first_of( wxS( "\"%^&|<>" ) ) != wxString::npos )
+        {
+            if( aMessage )
+                *aMessage = wxS( "The video file name contains characters that cannot be passed to ffmpeg." );
 
-        m_pipe = popen( cmd.utf8_str(), "w" );
+            return false;
+        }
+
+        wxString cmd = wxString::Format( wxS( "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s %dx%d -r %d "
+                                              "-i - -c:v libx264 -pix_fmt yuv420p -movflags +faststart \"%s\"" ),
+                                         aWidth, aHeight, aFps, aPath );
+        m_pipe = _popen( cmd.utf8_str(), "wb" );
 
         if( m_pipe )
+#else
+        // "file:" keeps a name starting with '-' or holding ':' from being read as an option or
+        // protocol.
+        std::vector<std::string> args = { "ffmpeg",
+                                          "-y",
+                                          "-loglevel",
+                                          "error",
+                                          "-f",
+                                          "rawvideo",
+                                          "-pix_fmt",
+                                          "rgb24",
+                                          "-s",
+                                          std::to_string( aWidth ) + "x" + std::to_string( aHeight ),
+                                          "-r",
+                                          std::to_string( aFps ),
+                                          "-i",
+                                          "-",
+                                          "-c:v",
+                                          "libx264",
+                                          "-pix_fmt",
+                                          "yuv420p",
+                                          "-movflags",
+                                          "+faststart",
+                                          "file:" + aPath.ToStdString( wxConvUTF8 ) };
+
+        // Writing to an ffmpeg that has exited must fail the export, not kill KiCad.
+        m_oldSigpipe = signal( SIGPIPE, SIG_IGN );
+        m_pid = spawnFfmpeg( args, &m_fd );
+
+        if( m_pid > 0 )
+#endif
         {
             if( aMessage )
                 *aMessage = wxString::Format( wxS( "Writing %s" ), aPath );
 
             return true;
         }
+
+#ifndef _WIN32
+        signal( SIGPIPE, m_oldSigpipe );
+#endif
     }
 
     // No ffmpeg: write numbered frames next to the requested file.
@@ -80,8 +221,21 @@ bool JOURNAL_VIDEO_WRITER::Open( const wxString& aPath, int aWidth, int aHeight,
     dir.AppendDir( wxFileName( aPath ).GetName() + wxS( "_frames" ) );
     m_pngDir = dir.GetPath();
 
-    if( !wxFileName::Mkdir( m_pngDir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+    // Never mix frames into an older export.
+    if( wxFileName::DirExists( m_pngDir ) && wxDir( m_pngDir ).HasFiles() )
+    {
+        if( aMessage )
+            *aMessage = wxString::Format( wxS( "ffmpeg was not found and %s already holds files." ), m_pngDir );
+
+        m_pngDir.clear();
         return false;
+    }
+
+    if( !wxFileName::Mkdir( m_pngDir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+    {
+        m_pngDir.clear();
+        return false;
+    }
 
     if( !wxImage::FindHandler( wxBITMAP_TYPE_PNG ) )
         wxImage::AddHandler( new wxPNGHandler );
@@ -102,13 +256,35 @@ bool JOURNAL_VIDEO_WRITER::AddFrame( const wxImage& aImage )
 {
     wxCHECK( aImage.GetWidth() == m_width && aImage.GetHeight() == m_height, false );
 
+    size_t bytes = (size_t) m_width * m_height * 3;
+
+#ifdef _WIN32
     if( m_pipe )
     {
-        size_t bytes = (size_t) m_width * m_height * 3;
-
         if( fwrite( aImage.GetData(), 1, bytes, m_pipe ) != bytes )
             return false;
     }
+#else
+    if( m_fd >= 0 )
+    {
+        const unsigned char* data = aImage.GetData();
+
+        while( bytes > 0 )
+        {
+            ssize_t written = write( m_fd, data, bytes );
+
+            if( written < 0 && errno == EINTR )
+                continue;
+
+            // EPIPE: ffmpeg exited (bad output path, missing encoder, disk full).
+            if( written <= 0 )
+                return false;
+
+            data += written;
+            bytes -= (size_t) written;
+        }
+    }
+#endif
     else if( !m_pngDir.IsEmpty() )
     {
         wxFileName fn( m_pngDir, wxString::Format( wxS( "frame_%06d.png" ), m_frames ) );
@@ -130,10 +306,26 @@ bool JOURNAL_VIDEO_WRITER::Close()
 {
     bool ok = true;
 
+#ifdef _WIN32
     if( m_pipe )
-        ok = pclose( m_pipe ) == 0;
+        ok = _pclose( m_pipe ) == 0;
 
     m_pipe = nullptr;
+#else
+    if( m_fd >= 0 )
+        close( m_fd );
+
+    m_fd = -1;
+
+    if( m_pid > 0 )
+    {
+        ok = waitOk( m_pid );
+        signal( SIGPIPE, m_oldSigpipe );
+    }
+
+    m_pid = -1;
+#endif
+
     return ok;
 }
 

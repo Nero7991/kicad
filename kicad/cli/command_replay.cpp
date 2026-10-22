@@ -105,6 +105,10 @@ CLI::REPLAY_COMMAND::REPLAY_COMMAND( bool aIsBoard ) :
 }
 
 
+/// Largest video side; 8K.  Larger frames need gigabytes per frame buffer.
+static constexpr int MAX_VIDEO_SIZE = 8192;
+
+
 int CLI::REPLAY_COMMAND::doPerform( KIWAY& aKiway )
 {
     auto job = std::make_unique<JOB_REPLAY>( m_isBoard ? "pcb_replay" : "sch_replay" );
@@ -129,9 +133,22 @@ int CLI::REPLAY_COMMAND::doPerform( KIWAY& aKiway )
     long     height = 0;
 
     if( !size.BeforeFirst( 'x' ).ToLong( &width ) || !size.AfterFirst( 'x' ).ToLong( &height ) || width < 16
-        || height < 16 )
+        || height < 16 || width > MAX_VIDEO_SIZE || height > MAX_VIDEO_SIZE )
     {
-        wxFprintf( stderr, _( "Invalid --size '%s'; expected WIDTHxHEIGHT\n" ), size );
+        wxFprintf( stderr, _( "Invalid --size '%s'; expected WIDTHxHEIGHT, each 16 to %d\n" ), size, MAX_VIDEO_SIZE );
+        return EXIT_CODES::ERR_ARGS;
+    }
+
+    if( job->m_fps < 1 || job->m_fps > 240 )
+    {
+        wxFprintf( stderr, _( "Invalid --fps %d; expected 1 to 240\n" ), job->m_fps );
+        return EXIT_CODES::ERR_ARGS;
+    }
+
+    // Also rejects NaN.
+    if( !( job->m_eventsPerSecond >= 0.1 && job->m_eventsPerSecond <= 1000.0 ) )
+    {
+        wxFprintf( stderr, _( "Invalid --events-per-second; expected 0.1 to 1000\n" ) );
         return EXIT_CODES::ERR_ARGS;
     }
 

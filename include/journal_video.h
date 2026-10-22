@@ -37,8 +37,9 @@ class JOURNAL_REPLAYER;
 
 
 /**
- * Encodes frames into a video by piping raw RGB into an external ffmpeg process.  When ffmpeg
- * is not on the PATH it writes a numbered PNG sequence instead.  KiCad does not link libav.
+ * Encodes frames into a video by piping raw RGB into an external ffmpeg process, started
+ * directly (no shell) so the file name is passed as one argument.  When ffmpeg is not on the
+ * PATH it writes a numbered PNG sequence instead.  KiCad does not link libav.
  */
 class JOURNAL_VIDEO_WRITER
 {
@@ -57,7 +58,13 @@ public:
     static bool FfmpegAvailable();
 
 private:
-    FILE*    m_pipe = nullptr;
+#ifdef _WIN32
+    FILE* m_pipe = nullptr;
+#else
+    int m_fd = -1;
+    int m_pid = -1;
+    void ( *m_oldSigpipe )( int ) = nullptr;
+#endif
     wxString m_pngDir;
     int      m_width = 0;
     int      m_height = 0;
