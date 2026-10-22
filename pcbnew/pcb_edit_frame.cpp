@@ -1497,6 +1497,9 @@ void PCB_EDIT_FRAME::doCloseWindow()
     if( GetBoard() )
         Kiway().LocalHistory().UnregisterSaver( GetBoard() );
 
+    // Quitting may end the program before this frame is destroyed.
+    PCB_EDIT_JOURNAL::OnFrameClosed( this );
+
     // On Windows 7 / 32 bits, on OpenGL mode only, Pcbnew crashes
     // when closing this frame if a footprint was selected, and the footprint editor called
     // to edit this footprint, and when closing pcbnew if this footprint is still selected
@@ -1656,6 +1659,7 @@ void PCB_EDIT_FRAME::ShowBoardSetupDialog( const wxString& aInitialPage, wxWindo
 
         // We don't know if anything was modified, so err on the side of requiring a save
         OnModify();
+        PCB_EDIT_JOURNAL::OnDesignChanged( this, _( "Board Setup" ) );
 
         Kiway().CommonSettingsChanged( TEXTVARS_CHANGED );
 

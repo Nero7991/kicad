@@ -28,6 +28,7 @@
 #include <bitmaps.h>
 #include <board.h>
 #include <board_commit.h>
+#include <pcb_edit_journal.h>
 #include <board_design_settings.h>
 #include <footprint.h>
 #include <gal/graphics_abstraction_layer.h>
@@ -377,6 +378,7 @@ void PCB_EDIT_FRAME::RunActionPlugin( ACTION_PLUGIN* aActionPlugin )
 
     // Apply changes, UndoList already handled
     commit.Push( _( "Apply Action Script" ), SKIP_UNDO | SKIP_SET_DIRTY );
+    PCB_EDIT_JOURNAL::OnDesignChanged( this, _( "Apply Action Script" ) );
 
     RebuildAndRefresh();
 }

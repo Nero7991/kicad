@@ -476,6 +476,8 @@ int PCB_EDIT_FRAME::inferLegacyEdgeClearance( BOARD* aBoard, bool aShowUserMsg )
 
 bool PCB_EDIT_FRAME::OpenProjectFiles( const std::vector<wxString>& aFileSet, int aCtl )
 {
+    PCB_EDIT_JOURNAL::OnProjectChanging( this );
+
     // This is for python:
     if( aFileSet.size() != 1 )
     {
