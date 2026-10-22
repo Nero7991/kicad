@@ -127,11 +127,11 @@ PCB_REPLAY_FRAME::PCB_REPLAY_FRAME( PCB_EDIT_FRAME* aEditor ) :
         m_visibleLayers( aEditor->GetBoard()->GetVisibleLayers() ),
         m_visibleElements( aEditor->GetBoard()->GetVisibleElements() )
 {
-    // The replayed ratsnest would be stale: replay does not maintain connectivity.
+    // The ratsnest is a design aid, not part of the history.
     m_visibleElements.set( LAYER_RATSNEST, false );
 
-    m_pcbCanvas = new PCB_DRAW_PANEL_GAL( this, wxID_ANY, wxDefaultPosition, wxSize( 800, 600 ),
-                                          aEditor->GetGalDisplayOptions(), aEditor->GetCanvas()->GetBackend() );
+    m_pcbCanvas = new PCB_DRAW_PANEL_GAL( this, wxID_ANY, wxDefaultPosition, wxSize( 800, 600 ), m_displayOptions,
+                                          aEditor->GetCanvas()->GetBackend() );
     m_pcbCanvas->UpdateColors();
     finishLayout( m_pcbCanvas );
     m_pcbCanvas->StartDrawing();
@@ -179,15 +179,18 @@ void PCB_REPLAY_FRAME::displayState( const std::vector<KIID>& aHighlight, bool a
     m_pcbCanvas->DisplayBoard( board );
     m_pcbCanvas->SyncLayersVisibility( board );
 
+    // The replay board has no project, so its own visibility settings do nothing; apply the
+    // editor's layer visibility to the view directly.  The ratsnest is never shown.
+    KIGFX::VIEW* view = m_pcbCanvas->GetView();
+
+    for( PCB_LAYER_ID layer : LSET::AllLayersMask().Seq() )
+        view->SetLayerVisible( layer, m_visibleLayers.Contains( layer ) );
+
+    view->SetLayerVisible( LAYER_RATSNEST, false );
+
     if( aZoomToFit )
     {
-        BOX2I box = PCB_REPLAY_RENDERER::BoardExtents( board );
-
-        if( box.GetWidth() > 0 && box.GetHeight() > 0 )
-        {
-            box.Inflate( std::max( box.GetWidth(), box.GetHeight() ) / 20 );
-            m_pcbCanvas->GetView()->SetViewport( BOX2D( box.GetOrigin(), box.GetSize() ) );
-        }
+        zoomToFit( PCB_REPLAY_RENDERER::BoardExtents( board ) );
     }
 
     m_pcbCanvas->ForceRefresh();

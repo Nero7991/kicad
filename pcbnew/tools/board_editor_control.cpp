@@ -59,6 +59,7 @@
 #include <netlist_reader/pcb_netlist.h>
 #include <origin_viewitem.h>
 #include <pcb_edit_frame.h>
+#include <pcb_edit_journal.h>
 #include <pcbnew_id.h>
 #include <project.h>
 #include <project/project_file.h> // LAST_PATH_TYPE
@@ -1420,6 +1421,7 @@ int BOARD_EDITOR_CONTROL::PlaceFootprint( const TOOL_EVENT& aEvent )
                     if( undo )
                     {
                         m_frame->PutDataInPreviousState( undo );
+                        PCB_EDIT_JOURNAL::OnUndoRedo( m_frame, undo, false );
                         m_frame->ClearListAndDeleteItems( undo );
                         delete undo;
                     }

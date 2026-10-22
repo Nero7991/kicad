@@ -46,8 +46,14 @@ namespace PCB_EDIT_JOURNAL
 void OnCommitPushed( PCB_BASE_FRAME* aFrame, const PICKED_ITEMS_LIST& aUndoList, const wxString& aLabel,
                      int aCommitFlags );
 
-/// An undo command is being reverted (aIsRedo false) or reapplied (aIsRedo true).
+/**
+ * An undo command was reverted (aIsRedo false) or reapplied (aIsRedo true).  Call after the
+ * board was changed: if the command cannot be resolved in the journal, a snapshot is logged.
+ */
 void OnUndoRedo( PCB_BASE_FRAME* aFrame, PICKED_ITEMS_LIST* aCommand, bool aIsRedo );
+
+/// The board was changed outside the commit system (dialogs, plugins, net renames): snapshot.
+void OnDesignChanged( PCB_BASE_FRAME* aFrame, const wxString& aLabel );
 
 /// A board was opened: open the project's journal and snapshot the files.
 void OnBoardLoaded( PCB_BASE_FRAME* aFrame );
@@ -57,6 +63,9 @@ void OnBoardSaved( PCB_BASE_FRAME* aFrame, const wxString& aFileName );
 
 /// The board editor is closing.
 void OnFrameClosed( PCB_BASE_FRAME* aFrame );
+
+/// The board editor is about to open another board: close its replay windows.
+void OnProjectChanging( PCB_BASE_FRAME* aFrame );
 
 /// @return the open journal, or nullptr.
 EDIT_JOURNAL* GetJournal();

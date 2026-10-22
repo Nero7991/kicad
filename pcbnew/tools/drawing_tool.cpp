@@ -77,6 +77,7 @@
 #include <gal/painter.h>
 #include <pad.h>
 #include <pcb_edit_frame.h>
+#include <pcb_edit_journal.h>
 #include <pcb_group.h>
 #include <pcb_point.h>
 #include <pcb_reference_image.h>
@@ -3339,6 +3340,7 @@ bool DRAWING_TOOL::drawShape( const TOOL_EVENT& aTool, PCB_SHAPE** aGraphic, std
                 if( PICKED_ITEMS_LIST* undo = m_frame->PopCommandFromUndoList() )
                 {
                     m_frame->PutDataInPreviousState( undo );
+                    PCB_EDIT_JOURNAL::OnUndoRedo( m_frame, undo, false );
                     m_frame->ClearListAndDeleteItems( undo );
                     delete undo;
                 }

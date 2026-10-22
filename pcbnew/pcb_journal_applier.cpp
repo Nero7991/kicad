@@ -32,6 +32,7 @@
 #include <board.h>
 #include <board_connected_item.h>
 #include <component_classes/component_class.h>
+#include <connectivity/connectivity_data.h>
 #include <component_classes/component_class_manager.h>
 #include <footprint.h>
 #include <netinfo.h>
@@ -43,30 +44,6 @@
 #include <richio.h>
 #include <zone.h>
 #include <zone_filler.h>
-
-
-namespace
-{
-/// Group membership is written as member KIIDs, which only resolve against the target board.
-std::vector<KIID> groupMembers( const std::string& aState )
-{
-    static const std::regex membersRe( R"re(\(members((?:\s+"[^"]*")+)\s*\))re" );
-    static const std::regex uuidRe( R"re("([^"]*)")re" );
-
-    std::vector<KIID> members;
-    std::smatch       match;
-
-    if( std::regex_search( aState, match, membersRe ) )
-    {
-        std::string list = match[1].str();
-
-        for( std::sregex_iterator it( list.begin(), list.end(), uuidRe ), end; it != end; ++it )
-            members.emplace_back( wxString::FromUTF8( ( *it )[1].str() ) );
-    }
-
-    return members;
-}
-} // namespace
 
 
 PCB_JOURNAL_APPLIER::PCB_JOURNAL_APPLIER() :
@@ -192,12 +169,58 @@ bool PCB_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
 {
     bool ok = true;
 
-    std::vector<const std::string*> toParse;
-    std::map<KIID, EDA_GROUP*>      groupOf;
-    std::set<EDA_GROUP*>            deletedGroups;
+    // Parse first: an item whose new state cannot be parsed stays as it is.
+    std::vector<const std::string*>     toParse;
+    std::map<std::string, std::string*> stateOf; // kiid -> new state
 
     for( const JOURNAL_ITEM_STATE& state : aStates )
     {
+        if( state.state && !state.state->empty() )
+            toParse.push_back( &*state.state );
+    }
+
+    std::vector<std::unique_ptr<BOARD>> scratchBoards;
+    std::set<std::string>               unparsed;
+
+    if( !toParse.empty() )
+    {
+        if( std::unique_ptr<BOARD> scratch = ParseItems( toParse ) )
+        {
+            scratchBoards.push_back( std::move( scratch ) );
+        }
+        else
+        {
+            // One bad state must not take the rest of the event with it.
+            for( const JOURNAL_ITEM_STATE& state : aStates )
+            {
+                if( !state.state || state.state->empty() )
+                    continue;
+
+                if( std::unique_ptr<BOARD> single = ParseItems( { &*state.state } ) )
+                    scratchBoards.push_back( std::move( single ) );
+                else
+                    unparsed.insert( state.kiid );
+            }
+
+            ok = false;
+        }
+    }
+
+    std::map<KIID, EDA_GROUP*> groupOf;
+    std::set<EDA_GROUP*>       deletedGroups;
+    CONNECTIVITY_DATA*         connectivity = m_board->GetConnectivity().get();
+
+    for( const JOURNAL_ITEM_STATE& state : aStates )
+    {
+        if( unparsed.count( state.kiid ) )
+        {
+            wxLogTrace( traceEditJournal, wxS( "Replay: cannot parse the state of %s; keeping it" ), state.kiid );
+            continue;
+        }
+
+        if( state.state && !state.state->empty() )
+            stateOf[state.kiid] = const_cast<std::string*>( &*state.state );
+
         KIID        id( wxString::FromUTF8( state.kiid ) );
         BOARD_ITEM* existing = m_board->ResolveItem( id, true );
 
@@ -217,11 +240,12 @@ bool PCB_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
             if( PCB_GROUP* group = dynamic_cast<PCB_GROUP*>( existing ) )
                 deletedGroups.insert( group );
 
+            // Keep connectivity free of pointers to deleted items (ratsnest, padstack layers).
+            if( connectivity )
+                connectivity->Remove( existing );
+
             removeItem( existing );
         }
-
-        if( state.state && !state.state->empty() )
-            toParse.push_back( &*state.state );
     }
 
     std::erase_if( groupOf,
@@ -230,56 +254,58 @@ bool PCB_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
                        return deletedGroups.count( aEntry.second ) > 0;
                    } );
 
-    if( toParse.empty() )
-        return ok;
-
-    std::unique_ptr<BOARD> scratch = ParseItems( toParse );
-
-    if( !scratch )
-        return false;
-
     std::vector<BOARD_ITEM*> parsed;
+    std::vector<PCB_GROUP*>  newGroups;
 
-    for( BOARD_ITEM* item : scratch->GetItemSet() )
+    for( std::unique_ptr<BOARD>& scratch : scratchBoards )
     {
-        if( item->GetParent() == scratch.get() && item->Type() != PCB_NETINFO_T )
-            parsed.push_back( item );
-    }
+        std::vector<BOARD_ITEM*> items;
 
-    std::vector<PCB_GROUP*> newGroups;
-
-    for( BOARD_ITEM* item : parsed )
-    {
-        if( EDA_GROUP* group = item->GetParentGroup() )
-            group->RemoveItem( item );
-
-        // A footprint's component class belongs to the board that parsed it; carry the names
-        // over and resolve them against the target before the scratch board goes away.
-        std::unordered_set<wxString> componentClasses;
-
-        if( item->Type() == PCB_FOOTPRINT_T )
+        for( BOARD_ITEM* item : scratch->GetItemSet() )
         {
-            FOOTPRINT* footprint = static_cast<FOOTPRINT*>( item );
+            if( item->GetParent() == scratch.get() && item->Type() != PCB_NETINFO_T )
+                items.push_back( item );
+        }
 
-            if( const COMPONENT_CLASS* cls = footprint->GetStaticComponentClass() )
+        for( BOARD_ITEM* item : items )
+        {
+            if( EDA_GROUP* group = item->GetParentGroup() )
+                group->RemoveItem( item );
+
+            // A footprint's component class belongs to the board that parsed it; carry the
+            // names over and resolve them against the target before the scratch board goes.
+            std::unordered_set<wxString> componentClasses;
+
+            if( item->Type() == PCB_FOOTPRINT_T )
             {
-                for( const COMPONENT_CLASS* constituent : cls->GetConstituentClasses() )
-                    componentClasses.insert( constituent->GetName() );
+                FOOTPRINT* footprint = static_cast<FOOTPRINT*>( item );
+
+                if( const COMPONENT_CLASS* cls = footprint->GetStaticComponentClass() )
+                {
+                    for( const COMPONENT_CLASS* constituent : cls->GetConstituentClasses() )
+                        componentClasses.insert( constituent->GetName() );
+                }
             }
+
+            scratch->Remove( item );
+            adoptItem( item );
+
+            if( item->Type() == PCB_FOOTPRINT_T )
+            {
+                FOOTPRINT* footprint = static_cast<FOOTPRINT*>( item );
+                footprint->ResolveComponentClassNames( m_board.get(), componentClasses );
+                footprint->InvalidateComponentClassCache();
+            }
+
+            if( connectivity )
+                connectivity->Add( item );
+
+            // Groups and generators (tuning patterns) both list their members.
+            if( PCB_GROUP* group = dynamic_cast<PCB_GROUP*>( item ) )
+                newGroups.push_back( group );
+
+            parsed.push_back( item );
         }
-
-        scratch->Remove( item );
-        adoptItem( item );
-
-        if( item->Type() == PCB_FOOTPRINT_T )
-        {
-            FOOTPRINT* footprint = static_cast<FOOTPRINT*>( item );
-            footprint->ResolveComponentClassNames( m_board.get(), componentClasses );
-            footprint->InvalidateComponentClassCache();
-        }
-
-        if( item->Type() == PCB_GROUP_T )
-            newGroups.push_back( static_cast<PCB_GROUP*>( item ) );
     }
 
     for( BOARD_ITEM* item : parsed )
@@ -292,25 +318,22 @@ bool PCB_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
 
     for( PCB_GROUP* group : newGroups )
     {
-        for( const std::string* state : toParse )
+        auto it = stateOf.find( group->m_Uuid.AsStdString() );
+
+        if( it == stateOf.end() )
+            continue;
+
+        for( const KIID& memberId : JournalGroupMembers( *it->second ) )
         {
-            if( state->find( group->m_Uuid.AsStdString() ) == std::string::npos )
-                continue;
+            BOARD_ITEM* member = m_board->ResolveItem( memberId, true );
 
-            for( const KIID& memberId : groupMembers( *state ) )
+            if( member && member != group && member->GetParent() == m_board.get() )
             {
-                BOARD_ITEM* member = m_board->ResolveItem( memberId, true );
+                if( EDA_GROUP* old = member->GetParentGroup() )
+                    old->RemoveItem( member );
 
-                if( member && member->GetParent() == m_board.get() )
-                {
-                    if( EDA_GROUP* old = member->GetParentGroup() )
-                        old->RemoveItem( member );
-
-                    group->AddItem( member );
-                }
+                group->AddItem( member );
             }
-
-            break;
         }
     }
 

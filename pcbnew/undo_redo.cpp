@@ -253,13 +253,12 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromUndoList( wxCommandEvent& aEvent )
     // Get the old list
     PICKED_ITEMS_LIST* list = PopCommandFromUndoList();
 
-    PCB_EDIT_JOURNAL::OnUndoRedo( this, list, false );
-
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
     bool drillMapChanged = undoListContainsDrillMap( list );
 
     // Undo the command
     PutDataInPreviousState( list, shapesChanged );
+    PCB_EDIT_JOURNAL::OnUndoRedo( this, list, false );
 
     if( drillMapChanged )
     {
@@ -301,13 +300,12 @@ void PCB_BASE_EDIT_FRAME::RestoreCopyFromRedoList( wxCommandEvent& aEvent )
     // Get the old list
     PICKED_ITEMS_LIST* list = PopCommandFromRedoList();
 
-    PCB_EDIT_JOURNAL::OnUndoRedo( this, list, true );
-
     bool shapesChanged = undoListContainsShapesOrFootprints( list );
     bool drillMapChanged = undoListContainsDrillMap( list );
 
     // Redo the command
     PutDataInPreviousState( list, shapesChanged );
+    PCB_EDIT_JOURNAL::OnUndoRedo( this, list, true );
 
     if( drillMapChanged )
     {
@@ -800,8 +798,8 @@ void PCB_BASE_EDIT_FRAME::ClearListAndDeleteItems( PICKED_ITEMS_LIST* aList )
 void PCB_BASE_EDIT_FRAME::RollbackFromUndo()
 {
     PICKED_ITEMS_LIST* undo = PopCommandFromUndoList();
-    PCB_EDIT_JOURNAL::OnUndoRedo( this, undo, false );
     PutDataInPreviousState( undo );
+    PCB_EDIT_JOURNAL::OnUndoRedo( this, undo, false );
     ClearListAndDeleteItems( undo );
     delete undo;
 

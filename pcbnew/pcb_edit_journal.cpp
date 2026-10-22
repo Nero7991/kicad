@@ -23,6 +23,7 @@
 
 #include <pcb_edit_journal.h>
 
+#include <functional>
 #include <memory>
 
 #include <wx/filename.h>
@@ -32,6 +33,10 @@
 #include <core/profile.h>
 #include <board_commit.h>
 #include <footprint.h>
+#include <journal_replay_frame.h>
+#include <ki_exception.h>
+#include <pcb_field.h>
+#include <pcb_group.h>
 #include <pcb_base_frame.h>
 #include <pcb_io/kicad_sexpr/pcb_io_kicad_sexpr.h>
 #include <project.h>
@@ -111,8 +116,12 @@ EDIT_JOURNAL* ensureJournal( PCB_BASE_FRAME* aFrame )
 
     wxString path = journalPathFor( aFrame );
 
+    // An unnamed board (File > New) has no journal; never keep logging into the last one.
     if( path.IsEmpty() )
+    {
+        s_journal.reset();
         return nullptr;
+    }
 
     if( !s_journal )
         s_journal = std::make_unique<EDIT_JOURNAL>( EDIT_JOURNAL::EDITOR::PCB );
@@ -131,16 +140,79 @@ EDIT_JOURNAL* ensureJournal( PCB_BASE_FRAME* aFrame )
 
 
 /**
- * State of aFootprint before a change to one of its children: a detached clone with the child
- * swapped back to its pre-edit image.
+ * The journal for an edit, or nullptr.  Closes the journal when recording was switched off or
+ * the frame now shows another (or an unnamed) board; the next open or save reopens it with a
+ * fresh snapshot.
  */
-std::string formatFootprintBefore( const FOOTPRINT* aFootprint, const BOARD_ITEM* aChild,
-                                   const BOARD_ITEM* aChildImage )
+EDIT_JOURNAL* activeJournal( PCB_BASE_FRAME* aFrame )
+{
+    EDIT_JOURNAL* journal = PCB_EDIT_JOURNAL::GetJournal();
+
+    if( journal && ( !EDIT_JOURNAL::IsEnabled() || journal->GetPath() != journalPathFor( aFrame ) ) )
+    {
+        s_journal.reset();
+        return nullptr;
+    }
+
+    return journal;
+}
+
+
+void guarded( PCB_BASE_FRAME* aFrame, const std::function<void()>& aHook )
+{
+    EDIT_JOURNAL::RunHook( s_journal, aFrame, aHook );
+}
+
+
+void logSnapshot( PCB_BASE_FRAME* aFrame, EDIT_JOURNAL* aJournal, const wxString& aLabel )
+{
+    BOARD* board = aFrame->GetBoard();
+    aJournal->LogSnapshot( aLabel, PCB_EDIT_JOURNAL::SnapshotFiles( board, board->GetFileName() ) );
+}
+
+
+/**
+ * Cloning a footprint gives its mandatory fields new KIIDs.  Give them back the KIIDs of
+ * aIdentity's fields, which are the ones undo keeps on the board.
+ */
+void restoreFieldIds( FOOTPRINT* aClone, const FOOTPRINT* aIdentity )
+{
+    if( !aIdentity )
+        return;
+
+    for( PCB_FIELD* field : aClone->GetFields() )
+    {
+        if( !field->IsMandatory() )
+            continue;
+
+        if( const PCB_FIELD* original = aIdentity->GetField( field->GetId() ) )
+            field->SetUuidDirect( original->m_Uuid );
+    }
+}
+
+
+/// Format aState, a pre-edit image of a footprint, with the live footprint's field KIIDs.
+std::string formatFootprintImage( const FOOTPRINT* aState, const FOOTPRINT* aIdentity )
+{
+    std::unique_ptr<FOOTPRINT> clone( static_cast<FOOTPRINT*>( aState->Clone() ) );
+    clone->SetParent( nullptr );
+    restoreFieldIds( clone.get(), aIdentity );
+    return PCB_EDIT_JOURNAL::FormatItem( clone.get() );
+}
+
+
+/**
+ * State of aFootprint before a change to one of its children: a detached clone with the child
+ * swapped back to its pre-edit image, or put back if the change removed it.
+ */
+std::string formatFootprintBefore( const FOOTPRINT* aFootprint, const BOARD_ITEM* aChild, const BOARD_ITEM* aChildImage,
+                                   bool aChildRemoved )
 {
     std::unique_ptr<FOOTPRINT> clone( static_cast<FOOTPRINT*>( aFootprint->Clone() ) );
 
     // Detached, so swapping data cannot touch the live board's item caches.
     clone->SetParent( nullptr );
+    restoreFieldIds( clone.get(), aFootprint );
 
     if( aChildImage )
     {
@@ -157,6 +229,8 @@ std::string formatFootprintBefore( const FOOTPRINT* aFootprint, const BOARD_ITEM
 
         if( target )
             target->SwapItemData( image.get() );
+        else if( aChildRemoved )
+            clone->Add( image.release(), ADD_MODE::APPEND, true );
     }
 
     return PCB_EDIT_JOURNAL::FormatItem( clone.get() );
@@ -198,6 +272,15 @@ std::string PCB_EDIT_JOURNAL::FormatItem( const BOARD_ITEM* aItem )
 
 std::vector<EDIT_JOURNAL_CHANGE> PCB_EDIT_JOURNAL::BuildChanges( const PICKED_ITEMS_LIST& aList )
 {
+    auto formatLink = []( const BOARD_ITEM* aLink, const BOARD_ITEM* aItem )
+    {
+        if( aLink->Type() == PCB_FOOTPRINT_T && aItem->Type() == PCB_FOOTPRINT_T )
+            return formatFootprintImage( static_cast<const FOOTPRINT*>( aLink ),
+                                         static_cast<const FOOTPRINT*>( aItem ) );
+
+        return FormatItem( aLink );
+    };
+
     std::vector<EDIT_JOURNAL_CHANGE> changes;
 
     for( unsigned ii = 0; ii < aList.GetCount(); ++ii )
@@ -225,7 +308,8 @@ std::vector<EDIT_JOURNAL_CHANGE> PCB_EDIT_JOURNAL::BuildChanges( const PICKED_IT
             // A footprint child was edited on its own (e.g. a field hidden from the board);
             // record it as a change to the whole footprint.
             change.change = "modify";
-            change.before = formatFootprintBefore( parentFP, item, link );
+            change.before = formatFootprintBefore( parentFP, item, link,
+                                                   aList.GetPickedItemStatus( ii ) == UNDO_REDO::DELETED );
             change.after = FormatItem( parentFP );
         }
         else
@@ -239,19 +323,24 @@ std::vector<EDIT_JOURNAL_CHANGE> PCB_EDIT_JOURNAL::BuildChanges( const PICKED_IT
 
             case UNDO_REDO::DELETED:
                 // Undo re-inserts the removed item itself, not its image: cloning a footprint
-                // gives its default fields new KIIDs.  A group is the exception, because Push
-                // empties a removed group before we see it and only the image lists members.
+                // gives its default fields new KIIDs.  Groups and generators are the exception,
+                // because Push empties them before we see them and only the image lists members.
                 change.change = "delete";
-                change.before = FormatItem( link && item->Type() == PCB_GROUP_T ? link : item );
+                change.before = FormatItem( link && dynamic_cast<PCB_GROUP*>( item ) ? link : item );
                 break;
 
             case UNDO_REDO::CHANGED:
                 change.change = "modify";
 
                 if( link )
-                    change.before = FormatItem( link );
+                    change.before = formatLink( link, item );
 
                 change.after = FormatItem( item );
+
+                // Nothing the journal records changed (e.g. only a zone fill).
+                if( change.before == change.after )
+                    continue;
+
                 break;
 
             default: continue;
@@ -311,31 +400,47 @@ std::vector<std::pair<std::string, std::string>> PCB_EDIT_JOURNAL::SnapshotFiles
 void PCB_EDIT_JOURNAL::OnCommitPushed( PCB_BASE_FRAME* aFrame, const PICKED_ITEMS_LIST& aUndoList,
                                        const wxString& aLabel, int aCommitFlags )
 {
-    if( !isBoardEditor( aFrame ) || ( aCommitFlags & ( SKIP_UNDO | ZONE_FILL_OP ) ) )
+    // Zone fill commits are not skipped: "Update PCB from Schematic" also pushes with
+    // ZONE_FILL_OP.  Fill-only changes drop out in BuildChanges.
+    if( !isBoardEditor( aFrame ) || ( aCommitFlags & SKIP_UNDO ) || !aUndoList.GetCount() )
         return;
 
-    EDIT_JOURNAL* journal = GetJournal();
+    EDIT_JOURNAL* journal = activeJournal( aFrame );
 
-    if( !journal || !aUndoList.GetCount() )
+    if( !journal )
         return;
 
-    PROF_TIMER timer;
+    EDIT_JOURNAL::SEQ seq = EDIT_JOURNAL::NOTHING_JOURNALED;
 
-    std::vector<EDIT_JOURNAL_CHANGE> changes = BuildChanges( aUndoList );
+    guarded( aFrame,
+             [&]()
+             {
+                 PROF_TIMER timer;
 
-    if( changes.empty() )
-        return;
+                 std::vector<EDIT_JOURNAL_CHANGE> changes = BuildChanges( aUndoList );
 
-    size_t            count = changes.size();
-    EDIT_JOURNAL::SEQ seq = journal->LogCommit( aLabel, std::move( changes ) );
+                 if( changes.empty() )
+                     return;
 
-    wxLogTrace( traceEditJournal, wxS( "Journaled '%s': %zu items in %.2f ms on the UI thread" ), aLabel, count,
-                timer.msecs() );
+                 size_t count = changes.size();
+                 seq = journal->LogCommit( aLabel, std::move( changes ) );
 
-    // Tag the undo command so undo and redo can name the commit they reverse.
+                 wxLogTrace( traceEditJournal, wxS( "Journaled '%s': %zu items in %.2f ms on the UI thread" ), aLabel,
+                             count, timer.msecs() );
+             } );
+
+    // Tag the undo command so undo and redo can name the commit they reverse.  A command with
+    // nothing journaled is tagged too, so its undo is not mistaken for an untracked edit.
     if( PICKED_ITEMS_LIST* command = aFrame->PopCommandFromUndoList() )
     {
-        command->JournalEvents().push_back( seq );
+        try
+        {
+            command->JournalEvents().push_back( seq );
+        }
+        catch( ... )
+        {
+        }
+
         aFrame->PushCommandToUndoList( command );
     }
 }
@@ -343,22 +448,36 @@ void PCB_EDIT_JOURNAL::OnCommitPushed( PCB_BASE_FRAME* aFrame, const PICKED_ITEM
 
 void PCB_EDIT_JOURNAL::OnUndoRedo( PCB_BASE_FRAME* aFrame, PICKED_ITEMS_LIST* aCommand, bool aIsRedo )
 {
-    EDIT_JOURNAL* journal = GetJournal();
-
-    if( !isBoardEditor( aFrame ) || !journal || !aCommand )
+    if( !isBoardEditor( aFrame ) || !aCommand )
         return;
 
-    std::vector<uint64_t>& events = aCommand->JournalEvents();
+    EDIT_JOURNAL* journal = activeJournal( aFrame );
 
-    if( aIsRedo )
+    if( !journal )
+        return;
+
+    guarded( aFrame,
+             [&]()
+             {
+                 // Called after the board was changed, so a resync snapshot shows the result.
+                 if( !journal->LogUndoRedo( aCommand->GetDescription(), aCommand->JournalEvents(), aIsRedo ) )
+                     logSnapshot( aFrame, journal, aIsRedo ? wxS( "Redo (resync)" ) : wxS( "Undo (resync)" ) );
+             } );
+}
+
+
+void PCB_EDIT_JOURNAL::OnDesignChanged( PCB_BASE_FRAME* aFrame, const wxString& aLabel )
+{
+    if( !isBoardEditor( aFrame ) )
+        return;
+
+    if( EDIT_JOURNAL* journal = activeJournal( aFrame ) )
     {
-        for( uint64_t seq : events )
-            journal->LogRedo( aCommand->GetDescription(), seq );
-    }
-    else
-    {
-        for( auto it = events.rbegin(); it != events.rend(); ++it )
-            journal->LogUndo( aCommand->GetDescription(), *it );
+        guarded( aFrame,
+                 [&]()
+                 {
+                     logSnapshot( aFrame, journal, aLabel );
+                 } );
     }
 }
 
@@ -368,11 +487,12 @@ void PCB_EDIT_JOURNAL::OnBoardLoaded( PCB_BASE_FRAME* aFrame )
     if( !isBoardEditor( aFrame ) )
         return;
 
-    if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
-    {
-        BOARD* board = aFrame->GetBoard();
-        journal->LogSnapshot( wxS( "Open" ), SnapshotFiles( board, board->GetFileName() ) );
-    }
+    guarded( aFrame,
+             [&]()
+             {
+                 if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
+                     logSnapshot( aFrame, journal, wxS( "Open" ) );
+             } );
 }
 
 
@@ -381,13 +501,26 @@ void PCB_EDIT_JOURNAL::OnBoardSaved( PCB_BASE_FRAME* aFrame, const wxString& aFi
     if( !isBoardEditor( aFrame ) )
         return;
 
-    if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
-        journal->LogSnapshot( wxS( "Save" ), SnapshotFiles( aFrame->GetBoard(), aFileName ) );
+    guarded( aFrame,
+             [&]()
+             {
+                 if( EDIT_JOURNAL* journal = ensureJournal( aFrame ) )
+                     journal->LogSnapshot( wxS( "Save" ), SnapshotFiles( aFrame->GetBoard(), aFileName ) );
+             } );
+}
+
+
+void PCB_EDIT_JOURNAL::OnProjectChanging( PCB_BASE_FRAME* aFrame )
+{
+    JOURNAL_REPLAY_FRAME::CloseFor( aFrame );
 }
 
 
 void PCB_EDIT_JOURNAL::OnFrameClosed( PCB_BASE_FRAME* aFrame )
 {
-    if( isBoardEditor( aFrame ) )
-        s_journal.reset();
+    if( !isBoardEditor( aFrame ) )
+        return;
+
+    JOURNAL_REPLAY_FRAME::CloseFor( aFrame );
+    s_journal.reset();
 }

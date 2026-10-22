@@ -34,6 +34,7 @@
 #include <net_chain_bridging.h>
 #include <pad.h>
 #include <pcb_edit_frame.h>
+#include <pcb_edit_journal.h>
 #include <pcb_painter.h>
 #include <pgm_base.h>
 #include <settings/settings_manager.h>
@@ -1994,6 +1995,7 @@ void PCB_NET_INSPECTOR_PANEL::onRenameSelectedNet()
             m_netsList->Select( wxDataViewItem( r.value()->get() ) );
 
         m_frame->OnModify();
+        PCB_EDIT_JOURNAL::OnDesignChanged( m_frame, _( "Rename Net" ) );
 
         // Currently only tracks and pads have netname annotations and need to be redrawn,
         // but zones are likely to follow.  Since we don't have a way to ask what is current,
