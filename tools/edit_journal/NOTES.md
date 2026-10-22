@@ -281,3 +281,35 @@ Not fixed (known limitations):
 - The schematic offscreen renderer resolves fields against the root sheet path, so references
   on sub-sheets can render as "?".
 
+
+## Snapshot storage (2026-10-22)
+
+Schema 2 (`JOURNAL_SNAPSHOT_CODEC`, `common/journal_snapshot_codec.cpp`). Before it, every open,
+save and resync snapshot stored the full design text: a 6-event StickHub session (1.06 MB board)
+gave a 2.7 MB journal, about one design copy per save.
+
+- `snapshots` gains `encoding` (`raw`, `zstd`, `zstd-delta`) and `base_event`. A delta is zstd
+  (level 6, long-distance matching, window covering prefix + content, frame checksum) with the
+  previous snapshot of the same file as `ZSTD_CCtx_refPrefix`.
+- The writer keeps the newest decoded snapshot of each file (`m_snapshots`, loaded at `Open` from
+  this editor's rows) as the next base. It is updated only after the transaction commits, so a
+  failed write never becomes a base. Compression runs before `BEGIN`, outside the write lock.
+- After `MAX_CHAIN` (50) deltas a file is stored in full again. A base that does not decode at
+  `Open` also starts a new chain, so a damaged journal is not built on.
+- The replayer resolves chains with a per-file memo of the last decoded version, so reading
+  snapshots in order decodes each delta once. A missing, corrupt or out-of-order base
+  (`base_event >= event_id`), or an unknown encoding, sets the read error; nothing is guessed.
+- Dedupe of unchanged reopens now compares against the decoded cache instead of reading blobs.
+- v1 journals: the replayer detects the columns (`PRAGMA table_info`) and reads v1 read-only;
+  the writer migrates v1 to v2 with `ALTER TABLE` in one transaction. `stored > 2` is refused.
+- `ZSTD_WINDOWLOG_MIN/MAX` need `ZSTD_STATIC_LINKING_ONLY`; the codec uses its own bounds (10,
+  30) and refuses delta inputs over 1 GiB (falls back to a full zstd copy).
+
+Measured (`EditJournal/DeltaSnapshotsStaySmall`, 1 MB of board-like text, 21 saves with 3 edits
+between each): full copy 185,765 bytes, 20 deltas 3,523 bytes in total, largest 197 bytes.
+Before: 21 x 1,048,606 = 22 MB.
+
+Test trap: a wrong-base test built from single-byte runs (`"aaa...1"` against `"aaa...0"`)
+decodes correctly against either base, because every match lies inside the run. The test needs
+a base that shares no content with the real one.
+

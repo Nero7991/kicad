@@ -31,6 +31,7 @@
 
 #include <edit_journal.h>
 #include <journal_replayer.h>
+#include <journal_snapshot_codec.h>
 
 
 namespace
@@ -975,6 +976,272 @@ BOOST_AUTO_TEST_CASE( CloseLeavesSelfContainedFile )
         if( wxFileExists( copy + suffix ) )
             wxRemoveFile( copy + suffix );
     }
+}
+
+
+namespace
+{
+/// About 1 MB of board-like text that compresses about as poorly as a real board.
+std::string boardText( int aSeed )
+{
+    std::string  text;
+    unsigned int state = 12345;
+
+    for( int ii = 0; text.size() < 1024 * 1024; ++ii )
+    {
+        state = state * 1103515245 + 12345;
+        text += "  (segment (start " + std::to_string( state % 100000 ) + " " + std::to_string( ( state >> 8 ) % 9973 )
+                + ") (width 0.25) (layer F.Cu) (net " + std::to_string( ii % 300 ) + ") (uuid "
+                + std::to_string( state ) + "))\n";
+    }
+
+    // A few edits per version.
+    for( int ii = 0; ii < aSeed; ++ii )
+        text.replace( ( ii * 7919 * 13 ) % ( text.size() - 64 ), 20, "(edited " + std::to_string( ii ) + " )      " );
+
+    return text;
+}
+
+
+std::vector<std::string> snapshotContents( JOURNAL_REPLAYER& aReplayer, const std::string& aFile )
+{
+    std::vector<std::string> contents;
+
+    for( int ii = 0; ii < (int) aReplayer.GetEvents().size(); ++ii )
+    {
+        for( const auto& [file, content] : aReplayer.SnapshotFiles( ii ) )
+        {
+            if( file == aFile )
+                contents.push_back( content );
+        }
+    }
+
+    return contents;
+}
+} // namespace
+
+
+// A save after a few edits must cost about the size of the edits, not a design copy.
+BOOST_AUTO_TEST_CASE( DeltaSnapshotsStaySmall )
+{
+    std::vector<std::string> versions;
+
+    for( int ii = 0; ii <= 20; ++ii )
+        versions.push_back( boardText( ii * 3 ) );
+
+    {
+        EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( journal.Open( m_path ) );
+
+        for( const std::string& version : versions )
+            journal.LogSnapshot( wxS( "Save" ), { { "b.kicad_pcb", version } } );
+
+        journal.Flush();
+    }
+
+    OTHER_CONNECTION other( m_path );
+    int64_t          full = other.Count( "SELECT sum( length( content ) ) FROM snapshots WHERE encoding = 'zstd'" );
+    int64_t          deltas = other.Count( "SELECT sum( length( content ) ) FROM snapshots "
+                                                    "WHERE encoding = 'zstd-delta'" );
+    int64_t          largestDelta = other.Count( "SELECT max( length( content ) ) FROM snapshots "
+                                                          "WHERE encoding = 'zstd-delta'" );
+
+    BOOST_TEST_MESSAGE( "raw " << versions[0].size() << " full " << full << " 20 deltas " << deltas << " largest "
+                               << largestDelta );
+    BOOST_CHECK_EQUAL( other.Count( "SELECT count(*) FROM snapshots WHERE encoding = 'zstd'" ), 1 );
+    BOOST_CHECK_EQUAL( other.Count( "SELECT count(*) FROM snapshots WHERE encoding = 'zstd-delta'" ), 20 );
+    BOOST_CHECK_LT( full, (int64_t) versions[0].size() / 2 );
+    BOOST_CHECK_LT( largestDelta, 4096 );
+
+    // Every version comes back byte for byte, in order and after seeking around.
+    JOURNAL_REPLAYER replayer( EDIT_JOURNAL::EDITOR::PCB );
+    BOOST_REQUIRE( replayer.Open( m_path ) );
+    std::vector<std::string> read = snapshotContents( replayer, "b.kicad_pcb" );
+    BOOST_REQUIRE_EQUAL( read.size(), versions.size() );
+
+    for( size_t ii = 0; ii < versions.size(); ++ii )
+        BOOST_CHECK_MESSAGE( read[ii] == versions[ii], "version " << ii );
+
+    for( int ii : { 20, 3, 17, 0, 9 } )
+    {
+        JOURNAL_FILES files = replayer.SnapshotFiles( ii );
+        BOOST_REQUIRE_EQUAL( files.size(), 1 );
+        BOOST_CHECK_MESSAGE( files[0].second == versions[ii], "seek " << ii );
+    }
+
+    MAP_APPLIER applier;
+    replayer.SetApplier( &applier );
+    BOOST_CHECK( replayer.SeekTo( 14 ) );
+    BOOST_CHECK( applier.m_items["b.kicad_pcb"] == versions[14] );
+}
+
+
+// Chains are cut by full copies, and continue across sessions.
+BOOST_AUTO_TEST_CASE( DeltaChainsAreBounded )
+{
+    const int                count = JOURNAL_SNAPSHOT_CODEC::MAX_CHAIN * 2 + 10;
+    std::vector<std::string> versions;
+
+    for( int ii = 0; ii < count; ++ii )
+        versions.push_back( "header\n" + std::string( 5000, 'x' ) + "\nversion " + std::to_string( ii ) + "\n" );
+
+    // Several sessions, as when a project is opened and closed repeatedly.
+    for( int start = 0; start < count; start += 25 )
+    {
+        EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( journal.Open( m_path ) );
+
+        for( int ii = start; ii < std::min( count, start + 25 ); ++ii )
+            journal.LogSnapshot( wxS( "Save" ),
+                                 { { "b", versions[ii] }, { "p", "project " + std::to_string( ii / 10 ) } } );
+
+        journal.Flush();
+    }
+
+    OTHER_CONNECTION other( m_path );
+
+    // One full copy per MAX_CHAIN + 1 versions, for each file; reopening does not start a new chain.
+    BOOST_CHECK_EQUAL( other.Count( "SELECT count(*) FROM snapshots WHERE file = 'b' AND encoding = 'zstd'" ),
+                       ( count + JOURNAL_SNAPSHOT_CODEC::MAX_CHAIN ) / ( JOURNAL_SNAPSHOT_CODEC::MAX_CHAIN + 1 ) );
+    BOOST_CHECK_EQUAL(
+            other.Count( "SELECT count(*) FROM snapshots s WHERE encoding = 'zstd-delta' AND NOT EXISTS "
+                         "( SELECT 1 FROM snapshots b WHERE b.event_id = s.base_event AND b.file = s.file )" ),
+            0 );
+
+    JOURNAL_REPLAYER replayer( EDIT_JOURNAL::EDITOR::PCB );
+    BOOST_REQUIRE( replayer.Open( m_path ) );
+    std::vector<std::string> read = snapshotContents( replayer, "b" );
+    BOOST_REQUIRE_EQUAL( read.size(), versions.size() );
+
+    for( size_t ii = 0; ii < versions.size(); ++ii )
+        BOOST_CHECK_MESSAGE( read[ii] == versions[ii], "version " << ii );
+
+    // An unchanged reopen still stores nothing.
+    int64_t events = other.Count( "SELECT count(*) FROM events" );
+
+    {
+        EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( journal.Open( m_path ) );
+        journal.LogSnapshot( wxS( "Open" ),
+                             { { "b", versions.back() }, { "p", "project " + std::to_string( ( count - 1 ) / 10 ) } } );
+        journal.Flush();
+    }
+
+    BOOST_CHECK_EQUAL( other.Count( "SELECT count(*) FROM events" ), events );
+}
+
+
+// Journals written before snapshot encodings existed keep working, and are upgraded on open.
+BOOST_AUTO_TEST_CASE( SchemaOneJournalIsUpgraded )
+{
+    {
+        EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( journal.Open( m_path ) );
+    }
+
+    {
+        // The schema 1 snapshots table, holding the file text as is.
+        OTHER_CONNECTION other( m_path );
+        BOOST_REQUIRE(
+                other.Exec( "DROP TABLE snapshots;"
+                            "CREATE TABLE snapshots ( event_id INTEGER NOT NULL REFERENCES events(id),"
+                            " file TEXT NOT NULL, content BLOB NOT NULL );"
+                            "UPDATE meta SET value = '1' WHERE key = 'schema_version';"
+                            "INSERT INTO events(id, ts, editor, kind, label) VALUES(1, 0, 'pcb', 'snapshot', 'Open');"
+                            "INSERT INTO snapshots VALUES(1, 'b', 'old board text');" ) );
+    }
+
+    // Readable as is, without writing to it.
+    {
+        JOURNAL_REPLAYER replayer( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( replayer.Open( m_path ) );
+        JOURNAL_FILES files = replayer.SnapshotFiles( 0 );
+        BOOST_REQUIRE_EQUAL( files.size(), 1 );
+        BOOST_CHECK_EQUAL( files[0].second, "old board text" );
+    }
+
+    {
+        EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( journal.Open( m_path ) );
+
+        // Same as the schema 1 snapshot: nothing new is stored.
+        journal.LogSnapshot( wxS( "Open" ), { { "b", "old board text" } } );
+        journal.LogSnapshot( wxS( "Save" ), { { "b", "old board text, edited" } } );
+        journal.Flush();
+    }
+
+    OTHER_CONNECTION other( m_path );
+    BOOST_CHECK_EQUAL( other.Text( "SELECT value FROM meta WHERE key = 'schema_version'" ), "2" );
+    BOOST_CHECK_EQUAL( other.Count( "SELECT count(*) FROM events" ), 2 );
+    BOOST_CHECK_EQUAL( other.Text( "SELECT encoding FROM snapshots WHERE event_id = 2" ), "zstd-delta" );
+    BOOST_CHECK_EQUAL( other.Count( "SELECT base_event FROM snapshots WHERE event_id = 2" ), 1 );
+
+    JOURNAL_REPLAYER replayer( EDIT_JOURNAL::EDITOR::PCB );
+    BOOST_REQUIRE( replayer.Open( m_path ) );
+    std::vector<std::string> read = snapshotContents( replayer, "b" );
+    std::vector<std::string> expected = { "old board text", "old board text, edited" };
+    BOOST_CHECK_EQUAL_COLLECTIONS( read.begin(), read.end(), expected.begin(), expected.end() );
+}
+
+
+// A damaged chain fails the read; it never crashes or returns the wrong text.
+BOOST_AUTO_TEST_CASE( DamagedDeltaChainFailsCleanly )
+{
+    auto write = [&]()
+    {
+        wxRemoveFile( m_path );
+        EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( journal.Open( m_path ) );
+
+        // The first version shares nothing with the others, so a delta decoded against it is garbage.
+        journal.LogSnapshot( wxS( "Save" ), { { "b", std::string( 10000, 'z' ) } } );
+
+        for( int ii = 1; ii < 4; ++ii )
+            journal.LogSnapshot( wxS( "Save" ), { { "b", boardText( 0 ).substr( 0, 10000 ) + std::to_string( ii ) } } );
+
+        journal.Flush();
+    };
+
+    auto check = [&]( const char* aDamage )
+    {
+        write();
+
+        {
+            OTHER_CONNECTION other( m_path );
+            BOOST_REQUIRE( other.Exec( aDamage ) );
+        }
+
+        JOURNAL_REPLAYER replayer( EDIT_JOURNAL::EDITOR::PCB );
+        BOOST_REQUIRE( replayer.Open( m_path ) );
+        BOOST_CHECK_MESSAGE( replayer.SnapshotFiles( 3 ).empty(), aDamage );
+
+        MAP_APPLIER applier;
+        replayer.SetApplier( &applier );
+        BOOST_CHECK_MESSAGE( !replayer.SeekTo( 3 ), aDamage );
+
+        // Writing to the damaged journal starts a new chain instead of building on it.
+        {
+            EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::PCB );
+            BOOST_REQUIRE( journal.Open( m_path ) );
+            journal.LogSnapshot( wxS( "Save" ), { { "b", "after the damage" } } );
+            journal.Flush();
+        }
+
+        BOOST_REQUIRE( replayer.Open( m_path ) );
+        JOURNAL_FILES files = replayer.SnapshotFiles( 4 );
+        BOOST_REQUIRE_EQUAL( files.size(), 1 );
+        BOOST_CHECK_EQUAL( files[0].second, "after the damage" );
+    };
+
+    check( "UPDATE snapshots SET content = x'28b52ffd00' WHERE encoding = 'zstd'" );
+    check( "UPDATE snapshots SET content = x'00112233' WHERE event_id = 2" );
+    check( "DELETE FROM snapshots WHERE event_id = 1" );
+    check( "UPDATE snapshots SET base_event = event_id WHERE event_id = 3" );
+    check( "UPDATE snapshots SET base_event = 4 WHERE event_id = 2" );
+    check( "UPDATE snapshots SET encoding = 'brotli' WHERE event_id = 1" );
+
+    // A delta decoded against the wrong base is caught by zstd's size and checksum.
+    check( "UPDATE snapshots SET base_event = 1 WHERE event_id = 3" );
 }
 
 

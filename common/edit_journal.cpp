@@ -22,6 +22,7 @@
  */
 
 #include <edit_journal.h>
+#include <journal_snapshot_codec.h>
 
 #include <chrono>
 #include <map>
@@ -67,9 +68,11 @@ CREATE TABLE IF NOT EXISTS changes (
 CREATE INDEX IF NOT EXISTS changes_event ON changes(event_id);
 
 CREATE TABLE IF NOT EXISTS snapshots (
-    event_id INTEGER NOT NULL REFERENCES events(id),
-    file     TEXT NOT NULL,
-    content  BLOB NOT NULL
+    event_id   INTEGER NOT NULL REFERENCES events(id),
+    file       TEXT NOT NULL,
+    content    BLOB NOT NULL,
+    encoding   TEXT,
+    base_event INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS snapshots_event ON snapshots(event_id);
@@ -227,11 +230,14 @@ bool EDIT_JOURNAL::Open( const wxString& aPath )
 
     if( !initSchema() || !prepareStatements() )
     {
+        m_snapshots.clear();
         finalizeStatements();
         sqlite3_close( m_db );
         m_db = nullptr;
         return false;
     }
+
+    loadSnapshotCache();
 
     m_path = aPath;
     m_stop = false;
@@ -273,6 +279,7 @@ void EDIT_JOURNAL::Close()
     std::lock_guard<std::mutex> lock( m_mutex );
     m_queue.clear();
     m_seqToId.clear();
+    m_snapshots.clear();
     m_path.clear();
 }
 
@@ -318,7 +325,7 @@ bool EDIT_JOURNAL::initSchema()
 
     sqlite3_finalize( stmt );
 
-    // Never append to a journal written by a newer schema.
+    // Never append to a journal written by a newer schema; upgrade older ones in place.
     int stored = 0;
 
     if( sqlite3_prepare_v2( m_db, "SELECT value FROM meta WHERE key = 'schema_version'", -1, &stmt, nullptr )
@@ -330,6 +337,26 @@ bool EDIT_JOURNAL::initSchema()
         sqlite3_finalize( stmt );
     }
 
+    if( stored == 1 )
+    {
+        // Schema 2 adds snapshot encodings; schema 1 rows read as raw text.
+        const char* upgrade = "BEGIN IMMEDIATE;"
+                              "ALTER TABLE snapshots ADD COLUMN encoding TEXT;"
+                              "ALTER TABLE snapshots ADD COLUMN base_event INTEGER;"
+                              "UPDATE meta SET value = '2' WHERE key = 'schema_version';"
+                              "COMMIT;";
+
+        if( sqlite3_exec( m_db, upgrade, nullptr, nullptr, &err ) != SQLITE_OK )
+        {
+            wxLogTrace( traceEditJournal, wxS( "Cannot upgrade journal schema: %s" ), err ? err : "" );
+            sqlite3_free( err );
+            sqlite3_exec( m_db, "ROLLBACK", nullptr, nullptr, nullptr );
+            return false;
+        }
+
+        stored = 2;
+    }
+
     if( stored != SCHEMA_VERSION )
     {
         wxLogTrace( traceEditJournal, wxS( "Journal schema version %d is not %d" ), stored, SCHEMA_VERSION );
@@ -337,6 +364,42 @@ bool EDIT_JOURNAL::initSchema()
     }
 
     return true;
+}
+
+
+void EDIT_JOURNAL::loadSnapshotCache()
+{
+    m_snapshots.clear();
+
+    // The newest snapshot of each file this editor wrote is the base for the next delta.
+    sqlite3_stmt* stmt = nullptr;
+    const char*   sql = "SELECT s.file, MAX( s.event_id ) FROM snapshots s JOIN events e ON e.id = s.event_id "
+                        "WHERE e.editor = ? GROUP BY s.file";
+
+    if( sqlite3_prepare_v2( m_db, sql, -1, &stmt, nullptr ) != SQLITE_OK )
+        return;
+
+    sqlite3_bind_text( stmt, 1, editorName(), -1, SQLITE_STATIC );
+
+    std::vector<std::pair<std::string, int64_t>> latest;
+
+    while( sqlite3_step( stmt ) == SQLITE_ROW )
+    {
+        if( const char* file = (const char*) sqlite3_column_text( stmt, 0 ) )
+            latest.emplace_back( file, sqlite3_column_int64( stmt, 1 ) );
+    }
+
+    sqlite3_finalize( stmt );
+
+    for( const auto& [file, eventId] : latest )
+    {
+        SNAPSHOT_STATE state;
+        state.eventId = eventId;
+
+        // A file that does not decode simply starts a new chain with a full copy.
+        if( JOURNAL_SNAPSHOT_CODEC::ReadFile( m_db, true, eventId, file, &state.content, &state.depth ) )
+            m_snapshots[file] = std::move( state );
+    }
 }
 
 
@@ -351,7 +414,8 @@ bool EDIT_JOURNAL::prepareStatements()
            && prepare( "INSERT INTO changes(event_id, kiid, item_type, change, sheet, before, after) "
                        "VALUES(?, ?, ?, ?, ?, ?, ?)",
                        &m_insertChange )
-           && prepare( "INSERT INTO snapshots(event_id, file, content) VALUES(?, ?, ?)", &m_insertSnapshot );
+           && prepare( "INSERT INTO snapshots(event_id, file, content, encoding, base_event) VALUES(?, ?, ?, ?, ?)",
+                       &m_insertSnapshot );
 }
 
 
@@ -640,30 +704,25 @@ bool EDIT_JOURNAL::sameAsLastSnapshot( const RECORD& aRecord )
     if( !lastIsSnapshot )
         return false;
 
-    std::map<std::string, std::string> previous;
-    sqlite3_stmt*                      files = nullptr;
-    sqlite3_prepare_v2( m_db, "SELECT file, content FROM snapshots WHERE event_id = ?", -1, &files, nullptr );
-    sqlite3_bind_int64( files, 1, lastId );
+    sqlite3_stmt* count = nullptr;
+    int64_t       files = -1;
+    sqlite3_prepare_v2( m_db, "SELECT count(*) FROM snapshots WHERE event_id = ?", -1, &count, nullptr );
+    sqlite3_bind_int64( count, 1, lastId );
 
-    while( sqlite3_step( files ) == SQLITE_ROW )
-    {
-        const char* name = (const char*) sqlite3_column_text( files, 0 );
-        const char* data = (const char*) sqlite3_column_blob( files, 1 );
+    if( sqlite3_step( count ) == SQLITE_ROW )
+        files = sqlite3_column_int64( count, 0 );
 
-        if( name )
-            previous[name] = std::string( data ? data : "", (size_t) sqlite3_column_bytes( files, 1 ) );
-    }
+    sqlite3_finalize( count );
 
-    sqlite3_finalize( files );
-
-    if( previous.size() != aRecord.files.size() )
+    if( files != (int64_t) aRecord.files.size() )
         return false;
 
+    // The cache holds the newest snapshot of every file, decoded.
     for( const auto& [file, content] : aRecord.files )
     {
-        auto it = previous.find( file );
+        auto it = m_snapshots.find( file );
 
-        if( it == previous.end() || it->second != content )
+        if( it == m_snapshots.end() || it->second.eventId != lastId || it->second.content != content )
             return false;
     }
 
@@ -676,14 +735,54 @@ bool EDIT_JOURNAL::write( const RECORD& aRecord )
     if( aRecord.kind == KIND::SNAPSHOT && sameAsLastSnapshot( aRecord ) )
         return true;
 
+    // Compress outside the transaction, so the write lock is held only for the inserts.
+    std::vector<ENCODED_FILE> encoded;
+
+    for( const auto& [file, content] : aRecord.files )
+    {
+        ENCODED_FILE out;
+        auto         previous = m_snapshots.find( file );
+
+        if( previous != m_snapshots.end() && previous->second.depth < JOURNAL_SNAPSHOT_CODEC::MAX_CHAIN
+            && JOURNAL_SNAPSHOT_CODEC::Compress( content, &previous->second.content, &out.data ) )
+        {
+            out.encoding = JOURNAL_SNAPSHOT_CODEC::ZSTD_DELTA;
+            out.base = previous->second.eventId;
+            out.depth = previous->second.depth + 1;
+        }
+        else if( JOURNAL_SNAPSHOT_CODEC::Compress( content, nullptr, &out.data ) )
+        {
+            out.encoding = JOURNAL_SNAPSHOT_CODEC::ZSTD;
+        }
+        else
+        {
+            out.data = content;
+            out.encoding = JOURNAL_SNAPSHOT_CODEC::RAW;
+        }
+
+        encoded.push_back( std::move( out ) );
+    }
+
     // Each attempt already waits out the busy timeout; retry a lock held elsewhere a few times
     // unless the journal is closing.
     for( int attempt = 0;; ++attempt )
     {
-        int code = SQLITE_OK;
+        int     code = SQLITE_OK;
+        int64_t eventId = 0;
 
-        if( writeOnce( aRecord, &code ) )
+        if( writeOnce( aRecord, encoded, &code, &eventId ) )
+        {
+            // Only a committed snapshot may become the base of the next delta.
+            for( size_t ii = 0; ii < encoded.size(); ++ii )
+            {
+                SNAPSHOT_STATE& state = m_snapshots[aRecord.files[ii].first];
+                state.eventId = eventId;
+                state.content = aRecord.files[ii].second;
+                state.depth = encoded[ii].depth;
+            }
+
             return true;
+        }
 
         bool stopping = false;
 
@@ -699,7 +798,8 @@ bool EDIT_JOURNAL::write( const RECORD& aRecord )
 }
 
 
-bool EDIT_JOURNAL::writeOnce( const RECORD& aRecord, int* aErrorCode )
+bool EDIT_JOURNAL::writeOnce( const RECORD& aRecord, const std::vector<ENCODED_FILE>& aFiles, int* aErrorCode,
+                              int64_t* aEventId )
 {
     auto bindOptional = []( sqlite3_stmt* aStmt, int aIdx, const std::optional<std::string>& aValue )
     {
@@ -772,14 +872,22 @@ bool EDIT_JOURNAL::writeOnce( const RECORD& aRecord, int* aErrorCode )
             return fail( "change" );
     }
 
-    for( const auto& [file, content] : aRecord.files )
+    for( size_t ii = 0; ii < aFiles.size(); ++ii )
     {
-        sqlite3_stmt* sn = m_insertSnapshot;
+        const std::string&  file = aRecord.files[ii].first;
+        const ENCODED_FILE& data = aFiles[ii];
+        sqlite3_stmt*       sn = m_insertSnapshot;
         sqlite3_reset( sn );
         sqlite3_clear_bindings( sn );
         sqlite3_bind_int64( sn, 1, eventId );
         sqlite3_bind_text( sn, 2, file.c_str(), (int) file.size(), SQLITE_STATIC );
-        sqlite3_bind_blob64( sn, 3, content.data(), content.size(), SQLITE_STATIC );
+        sqlite3_bind_blob64( sn, 3, data.data.data(), data.data.size(), SQLITE_STATIC );
+        sqlite3_bind_text( sn, 4, data.encoding, -1, SQLITE_STATIC );
+
+        if( data.base )
+            sqlite3_bind_int64( sn, 5, data.base );
+        else
+            sqlite3_bind_null( sn, 5 );
 
         if( sqlite3_step( sn ) != SQLITE_DONE )
             return fail( "snapshot" );
@@ -792,6 +900,8 @@ bool EDIT_JOURNAL::writeOnce( const RECORD& aRecord, int* aErrorCode )
     // complete even if KiCad later exits without closing it.
     if( aRecord.kind == KIND::SNAPSHOT )
         sqlite3_wal_checkpoint_v2( m_db, nullptr, SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr );
+
+    *aEventId = eventId;
 
     std::lock_guard<std::mutex> lock( m_mutex );
     m_seqToId[aRecord.seq] = eventId;

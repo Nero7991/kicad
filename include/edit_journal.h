@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -85,7 +86,7 @@ public:
     /// Tag for an undo command whose commit had nothing to journal (e.g. a zone refill).
     static constexpr SEQ NOTHING_JOURNALED = 0;
 
-    static constexpr int SCHEMA_VERSION = 1;
+    static constexpr int SCHEMA_VERSION = 2; ///< 2: snapshot encodings (see JOURNAL_SNAPSHOT_CODEC)
 
     /// Warn (trace) once the writer falls this far behind.
     static constexpr size_t BACKLOG_WARNING = 1000;
@@ -197,7 +198,17 @@ private:
     SEQ  enqueue( std::unique_ptr<RECORD> aRecord );
     void writerLoop();
     bool write( const RECORD& aRecord );
-    bool writeOnce( const RECORD& aRecord, int* aErrorCode );
+    struct ENCODED_FILE
+    {
+        std::string data;
+        const char* encoding = nullptr;
+        int64_t     base = 0;  ///< event holding the previous version, for deltas
+        int         depth = 0; ///< deltas back to the last full copy
+    };
+
+    bool writeOnce( const RECORD& aRecord, const std::vector<ENCODED_FILE>& aFiles, int* aErrorCode,
+                    int64_t* aEventId );
+    void loadSnapshotCache();
     bool sameAsLastSnapshot( const RECORD& aRecord );
     bool initSchema();
     bool prepareStatements();
@@ -228,6 +239,17 @@ private:
     std::string                         m_lastError;
     std::unordered_map<SEQ, int64_t>    m_seqToId;
     std::thread                         m_writer;
+
+    /// Newest snapshot of each file, decoded; the base of the next delta.  Writer thread only
+    /// (and Open(), before it starts).
+    struct SNAPSHOT_STATE
+    {
+        int64_t     eventId = 0;
+        std::string content;
+        int         depth = 0;
+    };
+
+    std::map<std::string, SNAPSHOT_STATE> m_snapshots;
 
     static std::atomic<SEQ> s_nextSeq;
 };

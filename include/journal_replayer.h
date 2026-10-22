@@ -33,6 +33,7 @@
 #include <wx/string.h>
 
 #include <edit_journal.h>
+#include <journal_snapshot_codec.h>
 #include <kiid.h>
 
 struct sqlite3;
@@ -175,6 +176,8 @@ private:
     size_t                           m_keyframeBudget = 256 * 1024 * 1024;
     std::set<int>                    m_emptySnapshots;
     bool                             m_readError = false;
+    bool                             m_hasEncoding = false;
+    JOURNAL_SNAPSHOT_CODEC::MEMO     m_snapshotMemo; ///< last decoded snapshot of each file
     int                              m_position = -1;
     int                              m_lastAnchor = -1;
 };
