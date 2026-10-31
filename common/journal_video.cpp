@@ -32,6 +32,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -95,8 +96,11 @@ pid_t spawnFfmpeg( const std::vector<std::string>& aArgs, int* aStdin )
     if( !aStdin )
         posix_spawn_file_actions_addopen( &actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0 );
 
+    const char* path = getenv( "PATH" );
+    std::string program =
+            JOURNAL_VIDEO_WRITER::FindFfmpeg( path ? path : "", JOURNAL_VIDEO_WRITER::FfmpegFallbackDirs() );
     pid_t pid = -1;
-    int   rc = posix_spawnp( &pid, "ffmpeg", &actions, nullptr, argv.data(), environ );
+    int   rc = program.empty() ? ENOENT : posix_spawn( &pid, program.c_str(), &actions, nullptr, argv.data(), environ );
 
     posix_spawn_file_actions_destroy( &actions );
 
@@ -128,6 +132,55 @@ bool waitOk( pid_t aPid )
 }
 } // namespace
 #endif
+
+
+std::vector<std::string> JOURNAL_VIDEO_WRITER::FfmpegFallbackDirs()
+{
+#ifdef _WIN32
+    return {};
+#else
+    // Homebrew (Apple silicon, then Intel and Linux), MacPorts.
+    return { "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin" };
+#endif
+}
+
+
+std::string JOURNAL_VIDEO_WRITER::FindFfmpeg( const std::string& aPathEnv, const std::vector<std::string>& aExtraDirs )
+{
+#ifdef _WIN32
+    return "ffmpeg";
+#else
+    std::vector<std::string> dirs;
+    size_t                   start = 0;
+
+    while( start <= aPathEnv.size() )
+    {
+        size_t end = aPathEnv.find( ':', start );
+
+        if( end == std::string::npos )
+            end = aPathEnv.size();
+
+        // An empty PATH entry means the current directory; never run ffmpeg from there.
+        if( end > start && aPathEnv[start] == '/' )
+            dirs.push_back( aPathEnv.substr( start, end - start ) );
+
+        start = end + 1;
+    }
+
+    dirs.insert( dirs.end(), aExtraDirs.begin(), aExtraDirs.end() );
+
+    for( const std::string& dir : dirs )
+    {
+        std::string candidate = dir + "/ffmpeg";
+        struct stat info;
+
+        if( stat( candidate.c_str(), &info ) == 0 && S_ISREG( info.st_mode ) && access( candidate.c_str(), X_OK ) == 0 )
+            return candidate;
+    }
+
+    return {};
+#endif
+}
 
 
 bool JOURNAL_VIDEO_WRITER::FfmpegAvailable()
@@ -242,7 +295,8 @@ bool JOURNAL_VIDEO_WRITER::Open( const wxString& aPath, int aWidth, int aHeight,
 
     if( aMessage )
     {
-        *aMessage = wxString::Format( wxS( "ffmpeg was not found on the PATH; writing a PNG "
+        *aMessage = wxString::Format( wxS( "ffmpeg was not found on the PATH or in /opt/homebrew/bin, "
+                                           "/usr/local/bin or /opt/local/bin; writing a PNG "
                                            "sequence to %s instead (encode it with: ffmpeg -r %d "
                                            "-i frame_%%06d.png out.mp4)" ),
                                       m_pngDir, aFps );

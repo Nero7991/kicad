@@ -26,12 +26,16 @@
 #include <thread>
 
 #include <sqlite3.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 #include <wx/ffile.h>
 #include <wx/filename.h>
 
 #include <edit_journal.h>
 #include <journal_replayer.h>
 #include <journal_snapshot_codec.h>
+#include <journal_video.h>
 
 
 namespace
@@ -1243,6 +1247,52 @@ BOOST_AUTO_TEST_CASE( DamagedDeltaChainFailsCleanly )
     // A delta decoded against the wrong base is caught by zstd's size and checksum.
     check( "UPDATE snapshots SET base_event = 1 WHERE event_id = 3" );
 }
+
+
+#ifndef _WIN32
+// A KiCad started from the macOS Dock has a PATH without Homebrew's folders.
+BOOST_AUTO_TEST_CASE( FfmpegIsFoundOutsideThePath )
+{
+    wxString    root = m_path + wxS( ".dirs" );
+    std::string base = root.ToStdString();
+    std::string notExec = base + "/not_executable";
+    std::string isDir = base + "/directory";
+    std::string brew = base + "/brew";
+    std::string other = base + "/other";
+
+    for( const std::string& dir : { base, notExec, isDir, isDir + "/ffmpeg", brew, other } )
+        BOOST_REQUIRE( mkdir( dir.c_str(), 0755 ) == 0 );
+
+    auto makeFile = []( const std::string& aPath, mode_t aMode )
+    {
+        wxFFile file( aPath, wxS( "w" ) );
+        file.Write( wxS( "#!/bin/sh\n" ) );
+        file.Close();
+        chmod( aPath.c_str(), aMode );
+    };
+
+    makeFile( notExec + "/ffmpeg", 0644 );
+    makeFile( brew + "/ffmpeg", 0755 );
+    makeFile( other + "/ffmpeg", 0755 );
+
+    using W = JOURNAL_VIDEO_WRITER;
+
+    // Not on the PATH: found in a fallback folder.
+    BOOST_CHECK_EQUAL( W::FindFfmpeg( "/usr/sbin_none:" + notExec + ":" + isDir, { brew } ), brew + "/ffmpeg" );
+    BOOST_CHECK_EQUAL( W::FindFfmpeg( "", { brew } ), brew + "/ffmpeg" );
+
+    // The PATH comes first, as before.
+    BOOST_CHECK_EQUAL( W::FindFfmpeg( notExec + ":" + other, { brew } ), other + "/ffmpeg" );
+
+    // Empty and relative PATH entries never run a program from the current folder.
+    BOOST_CHECK_EQUAL( W::FindFfmpeg( "::.:relative", {} ), "" );
+    BOOST_CHECK_EQUAL( W::FindFfmpeg( notExec + ":" + isDir, {} ), "" );
+
+    BOOST_CHECK( !W::FfmpegFallbackDirs().empty() );
+
+    wxFileName::Rmdir( root, wxPATH_RMDIR_RECURSIVE );
+}
+#endif
 
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -330,3 +330,13 @@ Test trap: a wrong-base test built from single-byte runs (`"aaa...1"` against `"
 decodes correctly against either base, because every match lies inside the run. The test needs
 a base that shares no content with the real one.
 
+
+## ffmpeg lookup on macOS (2026-10-31)
+
+An app started from the Dock or Finder gets `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, so Homebrew's
+ffmpeg was never found and the replay window wrote PNG frames. `JOURNAL_VIDEO_WRITER::FindFfmpeg`
+now resolves the executable itself: the absolute `PATH` entries first (empty and relative entries
+are skipped, so ffmpeg is never run from the current folder), then `/opt/homebrew/bin`,
+`/usr/local/bin`, `/opt/local/bin`, and starts it with `posix_spawn` instead of `posix_spawnp`.
+Checked on Linux with `PATH=/nonexistent` and ffmpeg linked only into `/usr/local/bin`: video
+written; without the link: PNG fallback. Not yet run on a Mac.
