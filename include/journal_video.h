@@ -25,6 +25,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include <wx/image.h>
@@ -38,8 +39,8 @@ class JOURNAL_REPLAYER;
 
 /**
  * Encodes frames into a video by piping raw RGB into an external ffmpeg process, started
- * directly (no shell) so the file name is passed as one argument.  When ffmpeg is not on the
- * PATH it writes a numbered PNG sequence instead.  KiCad does not link libav.
+ * directly (no shell) so the file name is passed as one argument.  When ffmpeg is not found
+ * (see FindFfmpeg) it writes a numbered PNG sequence instead.  KiCad does not link libav.
  */
 class JOURNAL_VIDEO_WRITER
 {
@@ -56,6 +57,16 @@ public:
     int             GetFrameCount() const { return m_frames; }
 
     static bool FfmpegAvailable();
+
+    /**
+     * Find the ffmpeg executable: the first one in the directories of aPathEnv, then in
+     * aExtraDirs.  Apps started from the macOS Dock or Finder get a PATH without Homebrew's
+     * folders, hence the extra ones.  @return its full path, or an empty string.
+     */
+    static std::string FindFfmpeg( const std::string& aPathEnv, const std::vector<std::string>& aExtraDirs );
+
+    /// Where package managers install ffmpeg when it is not on the PATH.
+    static std::vector<std::string> FfmpegFallbackDirs();
 
 private:
 #ifdef _WIN32
