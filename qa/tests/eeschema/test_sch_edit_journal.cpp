@@ -300,8 +300,9 @@ std::set<wxString> filesBelow( const wxString& aDir )
 } // namespace
 
 
-// Wire merging and junction cleanup run after the commit's undo entry is stored.  They are
-// journaled as their own event, so replay ends with the same wires as the editor.
+// Wire merging and junction cleanup changes must reach the journal, so replay ends with the same
+// wires as the editor.  In KiCad 11 SCH_COMMIT runs the cleanup inside the commit, so these
+// changes are part of the commit's own event; undo and redo still journal them separately.
 BOOST_AUTO_TEST_CASE( ConnectivityCleanupIsJournaled )
 {
     LOCALE_IO dummy;
@@ -333,8 +334,8 @@ BOOST_AUTO_TEST_CASE( ConnectivityCleanupIsJournaled )
     SCH_COMMIT   cleanup( &mgr );
     sch.CleanUp( &cleanup, root );
 
-    // Without an editor (the schematic holder) CleanUp only stages its changes; apply them to
-    // the screen as the editor would.
+    // CleanUp applies its changes to the screen and stages them in the commit.  The commit is
+    // never pushed here, so the removed items are freed by the test.
     PICKED_ITEMS_LIST pickers;
     cleanup.GetJournalPickers( pickers );
 
@@ -348,12 +349,12 @@ BOOST_AUTO_TEST_CASE( ConnectivityCleanupIsJournaled )
 
         if( pickers.GetPickedItemStatus( ii ) == UNDO_REDO::NEWITEM )
         {
-            root->Append( item );
+            BOOST_CHECK( root->CheckIfOnDrawList( item ) );
             ++adds;
         }
         else if( pickers.GetPickedItemStatus( ii ) == UNDO_REDO::DELETED )
         {
-            root->Remove( item );
+            BOOST_CHECK( !root->CheckIfOnDrawList( item ) );
             removed.emplace_back( item );
             ++deletes;
         }

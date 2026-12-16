@@ -58,7 +58,6 @@ sheet file of the project and the `.kicad_pro` file.
 - Videos are rendered by a separate kicad-cli process, so the editor stays responsive. The path
   must end in `.mp4` and is taken relative to the project folder. Without ffmpeg, kicad-cli
   writes PNG frames and says where in the job output.
-- Standalone eeschema in 10.0.x does not answer `Ping` or other common commands (stock
-  behavior); the journal commands work. Under the KiCad project manager both work.
-- Upstream KiCad 11 has a much larger API, including schematic editing; these journal commands
-  are not part of it.
+- KiCad 11 has a much larger API of its own, including schematic editing; these journal
+  commands are an addition to it and are not upstream. On the 10.0.7 branch, standalone
+  eeschema does not answer `Ping` (stock behavior); in 11 it does.

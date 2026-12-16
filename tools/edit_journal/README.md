@@ -1,24 +1,24 @@
 # KiCad Edit Journal
 
-This fork of KiCad 10.0.7 records every edit made in the board and schematic editors to a
+This fork of KiCad 11.0.0-rc1 records every edit made in the board and schematic editors to a
 per-project SQLite journal, and can replay that journal step by step, export a design at any
 past event, or render the editing history to a video.
 
-Branch: `edit-journal` (based on tag `10.0.7`). Implementation notes and corrections to the
-design doc are in [NOTES.md](NOTES.md).
+Branch: `edit-journal-11` (based on tag `11.0.0-rc1`). The original port on KiCad 10.0.7 is
+branch `edit-journal`. Implementation notes and corrections to the design doc are in
+[NOTES.md](NOTES.md).
 
 ## Building
 
 The build runs inside an Ubuntu 24.04 container, so the host only needs Docker.
 
-    docker build -t kicad-ej-build -f tools/edit_journal/build.Dockerfile tools/edit_journal
-    mkdir -p build/docker
-    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD/build/docker kicad-ej-build \
+    docker build -t kicad-ej11-build -f tools/edit_journal/build.Dockerfile tools/edit_journal
+    mkdir -p build/docker11
+    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD/build/docker11 kicad-ej11-build \
         cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKICAD_BUILD_QA_TESTS=ON \
-              -DKICAD_SCRIPTING_WXPYTHON=OFF -DKICAD_USE_EGL=OFF \
-              -DKICAD_SIGNAL_INTEGRITY=OFF ../..
-    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD kicad-ej-build \
-        ninja -C build/docker kicad kicad-cli pcbnew eeschema resources/images.tar.gz
+              -DKICAD_USE_EGL=OFF -DKICAD_SIGNAL_INTEGRITY=OFF ../..
+    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD kicad-ej11-build \
+        ninja -C build/docker11 kicad kicad-cli pcbnew eeschema resources/images.tar.gz
 
 The only new dependency is SQLite 3 (`libsqlite3-dev`). Video export needs `ffmpeg` on the
 PATH at run time; without it a PNG sequence is written instead.
@@ -125,16 +125,16 @@ kicad-python.
 ## Tests
 
     docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -w $PWD -e KICAD_RUN_FROM_BUILD_DIR=1 \
-        kicad-ej-build bash -c "ninja -C build/docker qa_common qa_pcbnew qa_eeschema && \
-        build/docker/qa/tests/common/qa_common --run_test='EditJournal*' && \
-        build/docker/qa/tests/pcbnew/qa_pcbnew --run_test='PcbEditJournal*' && \
-        build/docker/qa/tests/eeschema/qa_eeschema --run_test='SchEditJournal*'"
+        kicad-ej11-build bash -c "ninja -C build/docker11 qa_common qa_pcbnew qa_eeschema && \
+        build/docker11/qa/tests/common/qa_common --run_test='EditJournal*' && \
+        build/docker11/qa/tests/pcbnew/qa_pcbnew --run_test='PcbEditJournal*' && \
+        build/docker11/qa/tests/eeschema/qa_eeschema --run_test='SchEditJournal*'"
 
 The command-line cases (hostile file names, ffmpeg failures, argument bounds, output
 containment) are in `qa/tests/cli/test_replay.py`:
 
     docker run --rm --init -v $PWD:$PWD -w $PWD/qa/tests/cli -e KICAD_RUN_FROM_BUILD_DIR=1 \
-        -e KICAD_CLI=$PWD/build/docker/kicad/kicad-cli kicad-ej-build \
+        -e KICAD_CLI=$PWD/build/docker11/kicad/kicad-cli kicad-ej11-build \
         python3 -m pytest -q -p no:cacheprovider test_replay.py
 
 For memory errors, configure a second tree with `-DCMAKE_BUILD_TYPE=Debug

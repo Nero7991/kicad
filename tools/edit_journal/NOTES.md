@@ -1,6 +1,7 @@
 # Edit journal: Phase 0 notes
 
-Base: tag `10.0.7` (`69cafb907e`), branch `edit-journal`. Corrections to the design doc
+Base: tag `10.0.7` (`69cafb907e`), branch `edit-journal`; ported to `11.0.0-rc1` (`119962927d`)
+on branch `edit-journal-11` (see "Port to KiCad 11" at the end). Corrections to the design doc
 (docs/features/KiCad Edit Journal - Design Doc.pdf) are marked **Correction**.
 
 ## Build
@@ -380,3 +381,50 @@ Trap: standalone eeschema does not register `API_HANDLER_COMMON`, so `Ping` retu
 (stock behavior). A readiness probe must use `GetOpenDocuments` instead.
 
 Not done: macOS and Windows runs of the API; the video job's process handling on Windows.
+
+## Port to KiCad 11 (2026-12-16)
+
+Branch `edit-journal-11` starts at tag `11.0.0-rc1` (`119962927d`). All 16 commits from
+`10.0.7..edit-journal` were cherry-picked in order. No journal source file needed a compile fix;
+the conflicts were all in hook sites and build lists.
+
+Build:
+
+- New packages: `glslang-tools spirv-tools spirv-cross libvulkan-dev libwayland-dev
+  wayland-protocols libunwind-dev libjpeg-dev` (the RHI shaders need `glslangValidator`).
+  SWIG and wxPython are no longer used; `-DKICAD_SCRIPTING_WXPYTHON` is gone.
+- Image `kicad-ej11-build`, build dir `build/docker11`, so both branches can be built side by side.
+- `KICAD_IPC_API` no longer exists; the API is always built. The `#ifdef KICAD_IPC_API` guards
+  in `pcb_edit_journal.cpp` and `sch_edit_journal.cpp` were removed, and
+  `api/api_handler_journal.cpp` joins the always-on API sources in `common/CMakeLists.txt`.
+- `zone_filler.cpp` moved into the common sources upstream, so `pcbnew/CMakeLists.txt` only
+  gains `pcb_journal_applier.cpp`.
+
+Hook changes:
+
+- `SCH_COMMIT::pushSchEdit` now runs connectivity cleanup (`CleanUpConnections( this, ... )`)
+  inside the commit, before the undo entry is saved. The cleanup's wire merges and junction
+  removals are therefore part of the commit's own journal event, which is more faithful than
+  the separate cleanup event used on 10.0.7. `OnCommitPushed` goes right after
+  `SaveCopyInUndoList`; `OnEditFinished` goes before the hierarchy refresh. Undo and redo
+  still clean up through a local commit, which is journaled by `OnConnectivityCleanup` as before.
+- `SCHEMATIC::CleanUp` now edits the screen itself even without an editor, so the
+  `ConnectivityCleanupIsJournaled` test no longer applies the staged changes by hand.
+- `ApplyPcbGalLayerOrder` is a free function; the offscreen renderer calls it directly.
+- `pcbnew_action_plugins.cpp` (SWIG action plugins) is deleted upstream; our hook there went
+  with it. The 11 plugin path goes through the IPC API, whose edits use `BOARD_COMMIT` and are
+  journaled.
+- The global edit tracks and vias dialog uses `BOARD_COMMIT` in 11, so its
+  `OnDesignChanged` hook was dropped.
+- `importFile` in `files-io.cpp` now ends with `AcknowledgeTopLevelSheetChange()`; the
+  `OnSchematicLoaded` hook follows it.
+- **Upstream fix:** `FOOTPRINT`'s copy constructor now keeps the mandatory fields' KIIDs. The
+  10.0.7 workaround in the applier still runs and is harmless; the test's precondition that a
+  clone gets new field KIIDs was dropped.
+- Standalone eeschema now registers `API_HANDLER_COMMON`, so `Ping` works there.
+
+Verified on 11: `qa_api` (ApiJournal), `qa_common` (EditJournal*), `qa_pcbnew` and
+`qa_eeschema` (*Journal*) report no errors; the pcbnew and eeschema API end-to-end runs under
+Xvfb pass (commits from kipy are journaled, state at an event, routing errors, video job, save
+snapshot). kicad-python 0.9.3 is still the newest release on PyPI and works for these calls;
+11's new commands (schematic editing and others) need bindings generated from `api/proto`.

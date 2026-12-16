@@ -528,8 +528,9 @@ BOOST_AUTO_TEST_CASE( FootprintChildDeleteIsUndoable )
 }
 
 
-// The pre-edit image of a moved footprint is a clone, whose mandatory fields get new KIIDs.
-// After undo, replay must have the live footprint's field KIIDs.
+// The pre-edit image of a moved footprint is a clone.  In KiCad 10 its mandatory fields got new
+// KIIDs; KiCad 11 keeps them.  Either way, after undo replay must have the live footprint's
+// field KIIDs.
 BOOST_AUTO_TEST_CASE( FootprintUndoKeepsFieldIds )
 {
     KI_TEST::LoadBoard( m_settingsManager, "api_kitchen_sink", m_board );
@@ -540,7 +541,6 @@ BOOST_AUTO_TEST_CASE( FootprintUndoKeepsFieldIds )
     openWithSnapshot( journal, m_path, board );
 
     std::unique_ptr<EDA_ITEM> image( fp->Clone() );
-    BOOST_CHECK( static_cast<FOOTPRINT*>( image.get() )->Reference().m_Uuid != fp->Reference().m_Uuid );
 
     fp->Move( VECTOR2I( pcbIUScale.mmToIU( 3 ), 0 ) );
 

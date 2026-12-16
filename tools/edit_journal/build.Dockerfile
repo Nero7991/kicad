@@ -1,5 +1,5 @@
-# Build environment for the KiCad edit-journal fork (KiCad 10.0.x on Ubuntu 24.04).
-# Build:  docker build -t kicad-ej-build -f tools/edit_journal/build.Dockerfile tools/edit_journal
+# Build environment for the KiCad edit-journal fork (KiCad 11.0.x on Ubuntu 24.04).
+# Build:  docker build -t kicad-ej11-build -f tools/edit_journal/build.Dockerfile tools/edit_journal
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,6 +13,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libcurl4-openssl-dev libssl-dev libboost-all-dev swig python3-dev \
     libngspice0-dev unixodbc-dev libpoppler-glib-dev libzstd-dev libbz2-dev \
     libspnav-dev libtbb-dev libsqlite3-dev zlib1g-dev \
+    glslang-tools spirv-tools spirv-cross libvulkan-dev libwayland-dev wayland-protocols \
+    libunwind-dev libjpeg-dev \
     ffmpeg xvfb xauth mesa-utils libgl1-mesa-dri sqlite3 gdb xdotool imagemagick \
     clang-format python3-pytest python3-cairosvg python3-pil python3-numpy \
     && rm -rf /var/lib/apt/lists/*
