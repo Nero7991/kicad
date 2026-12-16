@@ -1,0 +1,253 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+/*
+ * Edit journal commands.  Each request names a document: a board (DOCTYPE_PCB with
+ * board_filename) is answered by the board editor, a schematic (DOCTYPE_SCHEMATIC) by the
+ * schematic editor.  Both read the project's .kicad_journal file; only the events of the
+ * requesting editor are visible.  Pending journal writes are flushed before each read.
+ *
+ * Event ids are the journal's own ids: they increase over time and are shared by both editors,
+ * so the ids of one editor are not consecutive.
+ */
+
+syntax = "proto3";
+
+package kiapi.common.commands;
+
+import "common/types/base_types.proto";
+
+
+enum JournalEventKind
+{
+  JEK_UNKNOWN  = 0;
+  JEK_COMMIT   = 1;   // An edit; its changes are stored with it
+  JEK_UNDO     = 2;   // Reverts the commit named by ref_event_id
+  JEK_REDO     = 3;   // Reapplies the commit named by ref_event_id
+  JEK_SNAPSHOT = 4;   // A full copy of the design files (open, save, reload, other changes)
+}
+
+
+message JournalEvent
+{
+  int64 id = 1;
+
+  // Seconds since 1970-01-01 UTC
+  double timestamp = 2;
+
+  JournalEventKind kind = 3;
+
+  // The undo/redo label, e.g. "Move", or "Open" / "Save" for snapshots
+  string label = 4;
+
+  // For undo and redo: the commit event; 0 if the journal could not match it
+  int64 ref_event_id = 5;
+}
+
+
+// Returns JournalInfoResponse
+message GetJournalInfo
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+}
+
+message JournalInfoResponse
+{
+  // Recording is switched on and the journal for this document is open
+  bool recording = 1;
+
+  // The project's journal file; empty for an unnamed design
+  string path = 2;
+
+  // True if the journal file exists (it can be read even when recording is off)
+  bool exists = 3;
+
+  // Writes queued but not yet in the file, and writes that failed, since the journal was opened
+  uint64 pending_writes = 4;
+  uint64 failed_writes = 5;
+  string last_error = 6;
+
+  // Events of this editor in the file, and the id of the newest one (0 if there are none)
+  uint32 event_count = 7;
+  int64 last_event_id = 8;
+}
+
+
+// Returns JournalEventsResponse
+message GetJournalEvents
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+
+  // Only events with a larger id; 0 for all
+  int64 after_event_id = 2;
+
+  // At most this many events, oldest first; 0 for no limit
+  uint32 limit = 3;
+}
+
+message JournalEventsResponse
+{
+  repeated JournalEvent events = 1;
+
+  // True if limit cut the list short
+  bool more = 2;
+}
+
+
+enum JournalChangeType
+{
+  JCT_UNKNOWN = 0;
+  JCT_ADD     = 1;
+  JCT_MODIFY  = 2;
+  JCT_DELETE  = 3;
+}
+
+// One item changed by a commit.  States are the item's S-expression as in the design file
+// (for a board: the footprint, track, zone etc.; for a schematic: the item on its sheet).
+message JournalItemChange
+{
+  // Schematic sheet file relative to the project; empty for a board
+  string sheet = 1;
+
+  kiapi.common.types.KIID id = 2;
+
+  JournalChangeType change = 3;
+
+  // Absent for an add (before) and a delete (after)
+  optional string before = 4;
+  optional string after = 5;
+}
+
+// Returns JournalEventChangesResponse
+message GetJournalEventChanges
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+
+  int64 event_id = 2;
+}
+
+message JournalEventChangesResponse
+{
+  JournalEvent event = 1;
+
+  // For a commit: its changes.  For an undo or redo: the changes of the commit it refers to, as
+  // recorded (an undo reverts them).  Empty for a snapshot; use GetJournalState for its content.
+  repeated JournalItemChange changes = 2;
+}
+
+
+message JournalFile
+{
+  // Path relative to the project, e.g. "board.kicad_pcb" or "power.kicad_sch"
+  string name = 1;
+
+  string content = 2;
+}
+
+// Rebuilds the design as it was right after an event, without touching the open design.
+// Returns JournalStateResponse.  Large boards with long histories can take several seconds.
+message GetJournalState
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+
+  // 0 for the newest event
+  int64 event_id = 2;
+
+  // Boards only: refill zones after rebuilding (journals store zones unfilled)
+  bool refill_zones = 3;
+}
+
+message JournalStateResponse
+{
+  int64 event_id = 1;
+
+  // False if some events did not apply cleanly; the files are still the best reconstruction
+  bool clean = 2;
+
+  // A board is one file; a schematic is the project's sheet files
+  repeated JournalFile files = 3;
+}
+
+
+// Starts kicad-cli in the background to render a video of the journal up to an event.
+// Returns JournalVideoJobResponse; poll it with GetJournalVideoStatus.
+message StartJournalVideo
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+
+  // Output file ending in .mp4, absolute or relative to the project folder.  Without ffmpeg,
+  // kicad-cli writes PNG frames instead and says where in the output.
+  string path = 2;
+
+  // 0 for the newest event
+  int64 to_event_id = 3;
+
+  // 0 means the kicad-cli default: 30 fps, 1920x1080, 10 events per second
+  uint32 fps = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  double events_per_second = 7;
+
+  // Play at the recorded pace, idle gaps capped at 2 s
+  bool real_time = 8;
+
+  // Draw the event label, time and counter on each frame
+  bool overlay = 9;
+
+  // Boards only: skip refilling zones
+  bool no_refill = 10;
+
+  // Schematics only: sheet file to render, relative to the project; empty for the root sheet
+  string sheet = 11;
+}
+
+message JournalVideoJobResponse
+{
+  uint32 job_id = 1;
+}
+
+enum JournalJobState
+{
+  JJS_UNKNOWN   = 0;
+  JJS_RUNNING   = 1;
+  JJS_SUCCEEDED = 2;
+  JJS_FAILED    = 3;
+}
+
+// Returns JournalVideoStatusResponse
+message GetJournalVideoStatus
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+
+  uint32 job_id = 2;
+}
+
+message JournalVideoStatusResponse
+{
+  JournalJobState state = 1;
+
+  // kicad-cli exit code, once finished
+  int32 exit_code = 2;
+
+  // kicad-cli output, once finished
+  string output = 3;
+
+  // The video file
+  string path = 4;
+}

@@ -45,6 +45,11 @@
 #include <wildcards_and_files_ext.h>
 #include <zone.h>
 
+#include <api/api_handler_journal.h>
+#include <api/api_server.h>
+#include <pcb_journal_applier.h>
+#include <pgm_base.h>
+
 
 namespace
 {
@@ -102,6 +107,60 @@ wxString journalPathFor( PCB_BASE_FRAME* aFrame )
         return wxEmptyString;
 
     return EDIT_JOURNAL::JournalPathForProject( projectFile );
+}
+
+
+std::unique_ptr<API_HANDLER_JOURNAL> s_apiHandler;
+
+
+/// Serve the journal commands of the IPC API for aFrame's board until the frame closes.
+void registerApi( PCB_BASE_FRAME* aFrame )
+{
+    if( s_apiHandler )
+        return;
+
+    API_JOURNAL_BINDING binding;
+    binding.editor = EDIT_JOURNAL::EDITOR::PCB;
+    binding.documentType = kiapi::common::types::DOCTYPE_PCB;
+
+    binding.isOpenDocument = [aFrame]( const kiapi::common::types::DocumentSpecifier& aDocument )
+    {
+        wxString name = wxFileName( aFrame->GetCurrentFileName() ).GetFullName();
+        return !name.IsEmpty() && aDocument.board_filename() == name.ToStdString( wxConvUTF8 );
+    };
+
+    binding.journalPath = [aFrame]()
+    {
+        return journalPathFor( aFrame );
+    };
+
+    binding.liveJournal = []()
+    {
+        return s_journal.get();
+    };
+
+    binding.makeApplier = []()
+    {
+        return std::make_unique<PCB_JOURNAL_APPLIER>();
+    };
+
+    binding.refillZones = []( JOURNAL_APPLIER& aApplier )
+    {
+        static_cast<PCB_JOURNAL_APPLIER&>( aApplier ).RefillZones();
+    };
+
+    s_apiHandler = std::make_unique<API_HANDLER_JOURNAL>( std::move( binding ) );
+    Pgm().GetApiServer().RegisterHandler( s_apiHandler.get() );
+}
+
+
+void deregisterApi()
+{
+    if( !s_apiHandler )
+        return;
+
+    Pgm().GetApiServer().DeregisterHandler( s_apiHandler.get() );
+    s_apiHandler.reset();
 }
 
 
@@ -487,6 +546,8 @@ void PCB_EDIT_JOURNAL::OnBoardLoaded( PCB_BASE_FRAME* aFrame )
     if( !isBoardEditor( aFrame ) )
         return;
 
+    registerApi( aFrame );
+
     guarded( aFrame,
              [&]()
              {
@@ -522,5 +583,8 @@ void PCB_EDIT_JOURNAL::OnFrameClosed( PCB_BASE_FRAME* aFrame )
         return;
 
     JOURNAL_REPLAY_FRAME::CloseFor( aFrame );
+
+    deregisterApi();
+
     s_journal.reset();
 }

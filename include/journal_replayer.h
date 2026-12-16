@@ -130,6 +130,25 @@ public:
     /// The item states event aIndex produces, with undo/redo resolved.
     std::vector<JOURNAL_ITEM_STATE> StatesForEvent( int aIndex );
 
+    /// One row of the changes table, as recorded.
+    struct CHANGE
+    {
+        std::string                sheet;
+        std::string                kiid;
+        std::string                change; ///< "add" | "modify" | "delete"
+        std::optional<std::string> before;
+        std::optional<std::string> after;
+    };
+
+    /**
+     * The changes recorded for event aIndex.  For an undo or redo these are the changes of the
+     * commit it refers to (an undo reverts them).  Empty for snapshots.
+     */
+    std::vector<CHANGE> RecordedChanges( int aIndex );
+
+    /// True if a database read failed since the journal was opened.
+    bool HadReadError() const { return m_readError; }
+
     /// @return the snapshot files stored with event aIndex (empty if not a snapshot).
     JOURNAL_FILES SnapshotFiles( int aIndex );
 
@@ -151,15 +170,6 @@ public:
     void SetKeyframeBudget( size_t aBytes ) { m_keyframeBudget = aBytes; }
 
 private:
-    struct CHANGE
-    {
-        std::string                sheet;
-        std::string                kiid;
-        std::string                change;
-        std::optional<std::string> before;
-        std::optional<std::string> after;
-    };
-
     std::vector<CHANGE> loadChanges( int64_t aEventId );
     bool                applyEvent( int aIndex );
     bool                isAnchor( int aIndex );

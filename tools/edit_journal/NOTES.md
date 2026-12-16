@@ -340,3 +340,43 @@ are skipped, so ffmpeg is never run from the current folder), then `/opt/homebre
 `/usr/local/bin`, `/opt/local/bin`, and starts it with `posix_spawn` instead of `posix_spawnp`.
 Checked on Linux with `PATH=/nonexistent` and ffmpeg linked only into `/usr/local/bin`: video
 written; without the link: PNG fallback. Not yet run on a Mac.
+
+
+## IPC API commands (2026-12-16)
+
+Stock 10.0.7 has no journal commands in its IPC API, so an agent could reach the journal only
+through kicad-cli or by reading the SQLite file. Added `journal_commands.proto` (six commands,
+see `api/README.md`) and `API_HANDLER_JOURNAL` (`common/api/api_handler_journal.cpp`). The
+editors' frames are not touched: `PCB_EDIT_JOURNAL::OnBoardLoaded` and
+`SCH_EDIT_JOURNAL::OnSchematicLoaded` register the handler, `OnFrameClosed` removes it, and a
+binding struct of lambdas gives the handler the document check, journal path, live journal and
+applier. The only change to existing journal code is `JOURNAL_REPLAYER::RecordedChanges`
+(public access to the stored rows) and `HadReadError`.
+
+Choices:
+- Requests carry a `DocumentSpecifier`; the other editor's type returns `AS_UNHANDLED` so the
+  server tries the next handler, the same routing the stock handlers use.
+- Every read flushes the live journal first (5 s cap), so an edit made just before the request
+  is listed.
+- `GetJournalState` rebuilds on the UI thread with a fresh replayer and applier (no keyframe
+  cache across requests); it never touches the open design.
+- Video runs `kicad-cli pcb/sch replay --video` as a child process (`wxExecute` async), not in
+  process: rendering takes minutes and the renderer has never been run off the UI thread. The
+  job state is shared with the `wxProcess`, so a job survives its handler.
+
+Checked (Docker, Xvfb, `demos/stickhub`, kipy 0.9.3 with protobuf 5.29 and gencode from
+protoc 3.21):
+- `qa_api` suite `ApiJournal`: 6 cases pass (routing, no journal, flush, paging, changes of an
+  undo, state at each event, video request checks).
+- pcbnew: a track created and then modified through the stock `CreateItems` / `UpdateItems`
+  appeared as commits "Created items via API" and "Modified items via API" with ADD and MODIFY
+  changes; the state before the add lacked the track, the state after had it; a schematic
+  request got "no handler"; a wrong board name got "not open"; a 640x360 video job succeeded
+  (15,659 bytes); `board.save()` added a "Save" snapshot.
+- eeschema: info, events and state (root sheet and `.kicad_pro`, 140 `lib_id` as on disk), a
+  board request got "no handler", video job succeeded.
+
+Trap: standalone eeschema does not register `API_HANDLER_COMMON`, so `Ping` returns "no handler"
+(stock behavior). A readiness probe must use `GetOpenDocuments` instead.
+
+Not done: macOS and Windows runs of the API; the video job's process handling on Windows.

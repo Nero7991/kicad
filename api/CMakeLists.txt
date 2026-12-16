@@ -37,6 +37,7 @@ set( KIAPI_PROTO_SRCS
 
     internal/annotation.proto
     internal/cross_probe_commands.proto
+    common/commands/journal_commands.proto
 
     board/board.proto
     board/board_commands.proto
