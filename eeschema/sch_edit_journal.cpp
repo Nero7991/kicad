@@ -45,6 +45,13 @@
 #include <undo_redo_container.h>
 #include <wildcards_and_files_ext.h>
 
+#ifdef KICAD_IPC_API
+#include <api/api_handler_journal.h>
+#include <api/api_server.h>
+#include <pgm_base.h>
+#include <sch_journal_applier.h>
+#endif
+
 
 namespace
 {
@@ -83,6 +90,58 @@ wxString projectDir( const SCHEMATIC& aSchematic )
 {
     return aSchematic.Project().GetProjectPath();
 }
+
+
+#ifdef KICAD_IPC_API
+std::unique_ptr<API_HANDLER_JOURNAL> s_apiHandler;
+
+
+/// Serve the journal commands of the IPC API for aFrame's schematic until the frame closes.
+void registerApi( SCH_EDIT_FRAME* aFrame )
+{
+    if( s_apiHandler )
+        return;
+
+    API_JOURNAL_BINDING binding;
+    binding.editor = EDIT_JOURNAL::EDITOR::SCH;
+    binding.documentType = kiapi::common::types::DOCTYPE_SCHEMATIC;
+
+    // The stock schematic handler does not check the sheet path either; one schematic is open.
+    binding.isOpenDocument = [aFrame]( const kiapi::common::types::DocumentSpecifier& )
+    {
+        return !aFrame->Prj().GetProjectFullName().IsEmpty();
+    };
+
+    binding.journalPath = [aFrame]()
+    {
+        wxString projectFile = aFrame->Prj().GetProjectFullName();
+        return projectFile.IsEmpty() ? wxString() : EDIT_JOURNAL::JournalPathForProject( projectFile );
+    };
+
+    binding.liveJournal = []()
+    {
+        return s_journal.get();
+    };
+
+    binding.makeApplier = []()
+    {
+        return std::make_unique<SCH_JOURNAL_APPLIER>();
+    };
+
+    s_apiHandler = std::make_unique<API_HANDLER_JOURNAL>( std::move( binding ) );
+    Pgm().GetApiServer().RegisterHandler( s_apiHandler.get() );
+}
+
+
+void deregisterApi()
+{
+    if( !s_apiHandler )
+        return;
+
+    Pgm().GetApiServer().DeregisterHandler( s_apiHandler.get() );
+    s_apiHandler.reset();
+}
+#endif
 
 
 EDIT_JOURNAL* ensureJournal( SCH_EDIT_FRAME* aFrame )
@@ -492,6 +551,10 @@ void SCH_EDIT_JOURNAL::OnSchematicLoaded( SCH_EDIT_FRAME* aFrame )
 {
     s_pendingSnapshot.clear();
 
+#ifdef KICAD_IPC_API
+    registerApi( aFrame );
+#endif
+
     EDIT_JOURNAL::RunHook( s_journal, aFrame,
                            [&]()
                            {
@@ -522,5 +585,10 @@ void SCH_EDIT_JOURNAL::OnFrameClosed( SCH_EDIT_FRAME* aFrame )
 {
     JOURNAL_REPLAY_FRAME::CloseFor( aFrame );
     s_pendingSnapshot.clear();
+
+#ifdef KICAD_IPC_API
+    deregisterApi();
+#endif
+
     s_journal.reset();
 }

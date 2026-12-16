@@ -880,6 +880,7 @@ endif()
         ${COMMON_SRCS}
         api/api_handler_common.cpp
         api/api_handler_editor.cpp
+        api/api_handler_journal.cpp
     )
 endif()
 

@@ -103,6 +103,13 @@ Replay output never replaces the project's own files: `pcb replay -o` refuses th
 board and `sch replay -o` refuses the project folder. Sheets stored outside the project folder
 are skipped with a warning rather than written outside the output folder.
 
+## IPC API
+
+With the KiCad API turned on (Preferences > Plugins), scripts and agents can list events, read
+the item changes of each commit, rebuild the design at any event and start a video, through six
+journal commands. See [api/README.md](api/README.md) for the commands and a Python helper for
+kicad-python.
+
 ## Limitations
 
 - Edits made outside the normal commit system (Board Setup, Edit Track & Via Properties, net

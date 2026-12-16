@@ -224,6 +224,23 @@ std::vector<JOURNAL_REPLAYER::CHANGE> JOURNAL_REPLAYER::loadChanges( int64_t aEv
 }
 
 
+std::vector<JOURNAL_REPLAYER::CHANGE> JOURNAL_REPLAYER::RecordedChanges( int aIndex )
+{
+    if( aIndex < 0 || aIndex >= (int) m_events.size() || !m_db )
+        return {};
+
+    const JOURNAL_EVENT& event = m_events[aIndex];
+
+    if( event.kind == "commit" )
+        return loadChanges( event.id );
+
+    if( ( event.kind == "undo" || event.kind == "redo" ) && event.ref )
+        return loadChanges( event.ref );
+
+    return {};
+}
+
+
 JOURNAL_FILES JOURNAL_REPLAYER::SnapshotFiles( int aIndex )
 {
     JOURNAL_FILES files;

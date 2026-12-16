@@ -31,6 +31,7 @@ set( KIAPI_PROTO_SRCS
     common/commands/editor_commands.proto
     common/commands/project_commands.proto
     common/commands/variant_commands.proto
+    common/commands/journal_commands.proto
 
     board/board.proto
     board/board_commands.proto
