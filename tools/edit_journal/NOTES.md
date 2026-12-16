@@ -422,9 +422,23 @@ Hook changes:
   10.0.7 workaround in the applier still runs and is harmless; the test's precondition that a
   clone gets new field KIIDs was dropped.
 - Standalone eeschema now registers `API_HANDLER_COMMON`, so `Ping` works there.
+- `SaveDocument` for a schematic goes through `SCH_EDIT_FRAME_CONTEXT::SaveSchematic`
+  (`eeschema/api/sch_context.cpp`), which calls `SCH_API_SAVE::SaveSchematic` and never reaches
+  `SCH_EDIT_FRAME::SaveProject`. Without a hook there, a save made by an agent left no "Save"
+  snapshot. `OnSchematicSaved` is now called there on success. The board path already goes
+  through the frame's save and was fine.
 
 Verified on 11: `qa_api` (ApiJournal), `qa_common` (EditJournal*), `qa_pcbnew` and
 `qa_eeschema` (*Journal*) report no errors; the pcbnew and eeschema API end-to-end runs under
 Xvfb pass (commits from kipy are journaled, state at an event, routing errors, video job, save
 snapshot). kicad-python 0.9.3 is still the newest release on PyPI and works for these calls;
 11's new commands (schematic editing and others) need bindings generated from `api/proto`.
+
+Agent run on 11 (project manager under Xvfb, both editors open, a plain pynng client with
+Python generated from `api/proto`): read 140 symbols; `PlaceSymbolFromLibrary` RobotProtos:RSMALL
+as R99; `UpdateItems` value 4k7 and footprint `footprints:R_1005_C`; `CreateItems` a wire and
+local label; ERC task (7 violations); `UpdateBoardFromSchematic` (1 new footprint, R99 on the
+board); `UpdateItems` to move it; `PlaceFootprintFromLibrary`; DRC task with schematic parity
+(4 violations); `GetJournalState` on both documents shows every change; `SaveDocument` on both
+adds a "Save" snapshot to each. Journal labels: "Placed symbol via API", "Modified items via
+API", "Created items via API", "Update Netlist", "Placed footprint via API".

@@ -22,6 +22,7 @@
 #include <api/sch_api_save.h>
 
 #include <sch_edit_frame.h>
+#include <sch_edit_journal.h>
 
 
 class SCH_EDIT_FRAME_CONTEXT : public SCH_CONTEXT
@@ -69,7 +70,12 @@ public:
 
     bool SaveSchematic() override
     {
-        return SCH_API_SAVE::SaveSchematic( m_frame->Schematic(), m_frame->Prj() );
+        bool saved = SCH_API_SAVE::SaveSchematic( m_frame->Schematic(), m_frame->Prj() );
+
+        if( saved )
+            SCH_EDIT_JOURNAL::OnSchematicSaved( m_frame );
+
+        return saved;
     }
 
     bool SaveSchematicAs( const wxString& aFileName ) override
