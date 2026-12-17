@@ -471,3 +471,7 @@ Verified: `ApiJournal` (feed, undo/redo, busy, unimplemented), `SchApiWiring` (r
 connect two pins, connect to a named net, errors), and the live agent run: wiring nets, undo
 and redo on both editors with positions restored, and the feed delivering exactly the 15
 journal events of the run.
+
+Full `qa_api` passes on edit-journal-11, including upstream's API end-to-end tests. A failure of
+`ApiE2E/SaveDocumentAsSwitchesProject` was a stale lock file in `qa/data/pcbnew` from an earlier
+run, not a code change; see `docs/debugging/2026-12-17_e2e-saveas-stale-lock.md`.
