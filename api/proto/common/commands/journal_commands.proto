@@ -251,3 +251,106 @@ message JournalVideoStatusResponse
   // The video file
   string path = 4;
 }
+
+
+/*
+ * Change feed.  KiCad publishes each journal event, once written, on an nng pub0 socket.  A
+ * client subscribes (sub0, empty topic) to the returned url; each message is a serialized
+ * JournalFeedEvent.  The board and schematic editors each have their own feed, so ask each
+ * document for its url.  Messages sent before the subscription took effect are lost, so after
+ * subscribing call GetJournalEvents with the last id you know to catch up.  Requires journal
+ * recording to be on.
+ */
+
+// Returns JournalFeedResponse
+message GetJournalFeed
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+}
+
+message JournalFeedResponse
+{
+  // nng url of the pub0 socket, e.g. ipc:///tmp/kicad/api-feed.sock
+  string url = 1;
+}
+
+message JournalFeedChange
+{
+  // Schematic sheet file relative to the project; empty for a board
+  string sheet = 1;
+
+  kiapi.common.types.KIID id = 2;
+
+  JournalChangeType change = 3;
+
+  // KiCad item class name, e.g. "PCB_TRACK" or "SCH_SYMBOL"
+  string item_type = 4;
+}
+
+message JournalFeedEvent
+{
+  // DOCTYPE_PCB or DOCTYPE_SCHEMATIC
+  kiapi.common.types.DocumentType document_type = 1;
+
+  // The journal file the event was written to
+  string journal_path = 2;
+
+  JournalEvent event = 3;
+
+  // For a commit: the items it changed (without their content; see GetJournalEventChanges)
+  repeated JournalFeedChange changes = 4;
+}
+
+
+/*
+ * Undo and redo, as the editor's own Undo and Redo commands.  They are refused while the editor
+ * is busy (an interactive tool or a dialog is active).  Undo and redo are journaled like any
+ * other; the journal events created are reported.
+ */
+
+// Returns UndoHistoryResponse
+message GetUndoHistory
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+}
+
+message UndoHistoryResponse
+{
+  uint32 undo_count = 1;
+  uint32 redo_count = 2;
+
+  // Label of the next undo, e.g. "Move"; empty when there is none
+  string next_undo = 3;
+
+  // Label of the next redo; empty when there is none
+  string next_redo = 4;
+}
+
+// Returns UndoRedoResponse
+message UndoEdits
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+
+  // How many steps; 0 means 1
+  uint32 count = 2;
+}
+
+// Returns UndoRedoResponse
+message RedoEdits
+{
+  kiapi.common.types.DocumentSpecifier document = 1;
+
+  // How many steps; 0 means 1
+  uint32 count = 2;
+}
+
+message UndoRedoResponse
+{
+  // Steps performed; fewer than requested when the history ran out
+  uint32 performed = 1;
+
+  UndoHistoryResponse history = 2;
+
+  // Journal events written for the steps, in order (empty when recording is off)
+  repeated JournalEvent events = 3;
+}

@@ -28,6 +28,7 @@
 #include <api/common/types/base_types.pb.h>
 #include <edit_journal.h>
 
+class EDA_BASE_FRAME;
 class JOURNAL_APPLIER;
 
 using namespace kiapi::common::commands;
@@ -59,6 +60,18 @@ struct API_JOURNAL_BINDING
 
     /// kicad-cli; empty to look it up next to the running program.
     wxString cliPath;
+
+    /// Undo and redo; leave undo empty for an editor without them.
+    std::function<bool()>     isBusy;
+    std::function<int()>      undoCount;
+    std::function<int()>      redoCount;
+    std::function<wxString()> nextUndo;
+    std::function<wxString()> nextRedo;
+    std::function<void()>     undo;
+    std::function<void()>     redo;
+
+    /// Fill the undo and redo members from an editor frame's own history and actions.
+    void BindUndo( EDA_BASE_FRAME* aFrame );
 };
 
 
@@ -91,6 +104,22 @@ private:
 
     HANDLER_RESULT<JournalVideoStatusResponse>
     handleGetVideoStatus( const HANDLER_CONTEXT<GetJournalVideoStatus>& aCtx );
+
+    HANDLER_RESULT<JournalFeedResponse> handleGetFeed( const HANDLER_CONTEXT<GetJournalFeed>& aCtx );
+
+    HANDLER_RESULT<UndoHistoryResponse> handleGetUndoHistory( const HANDLER_CONTEXT<GetUndoHistory>& aCtx );
+
+    HANDLER_RESULT<UndoRedoResponse> handleUndo( const HANDLER_CONTEXT<UndoEdits>& aCtx );
+
+    HANDLER_RESULT<UndoRedoResponse> handleRedo( const HANDLER_CONTEXT<RedoEdits>& aCtx );
+
+    HANDLER_RESULT<UndoRedoResponse> undoRedo( const kiapi::common::types::DocumentSpecifier& aDocument,
+                                               uint32_t aCount, bool aRedo );
+
+    UndoHistoryResponse undoHistory() const;
+
+    /// The live journal if it is recording this design's journal file, else nullptr.
+    EDIT_JOURNAL* recordingJournal() const;
 
     /// AS_UNHANDLED for another editor's document, AS_BAD_REQUEST for one that is not open.
     HANDLER_RESULT<bool> checkDocument( const kiapi::common::types::DocumentSpecifier& aDocument ) const;

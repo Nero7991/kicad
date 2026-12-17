@@ -149,6 +149,8 @@ void registerApi( PCB_BASE_FRAME* aFrame )
         static_cast<PCB_JOURNAL_APPLIER&>( aApplier ).RefillZones();
     };
 
+    binding.BindUndo( aFrame );
+
     s_apiHandler = std::make_unique<API_HANDLER_JOURNAL>( std::move( binding ) );
     Pgm().GetApiServer().RegisterHandler( s_apiHandler.get() );
 }

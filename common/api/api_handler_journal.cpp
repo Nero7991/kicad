@@ -18,6 +18,7 @@
  */
 
 #include <api/api_handler_journal.h>
+#include <api/journal_feed.h>
 
 #include <atomic>
 
@@ -26,7 +27,10 @@
 #include <wx/stdpaths.h>
 #include <wx/utils.h>
 
+#include <eda_base_frame.h>
 #include <ki_exception.h>
+#include <tool/actions.h>
+#include <tool/tool_manager.h>
 #include <journal_replayer.h>
 
 using kiapi::common::types::DocumentSpecifier;
@@ -169,11 +173,19 @@ API_HANDLER_JOURNAL::API_HANDLER_JOURNAL( API_JOURNAL_BINDING aBinding ) :
     registerHandler<GetJournalState, JournalStateResponse>( &API_HANDLER_JOURNAL::handleGetState );
     registerHandler<StartJournalVideo, JournalVideoJobResponse>( &API_HANDLER_JOURNAL::handleStartVideo );
     registerHandler<GetJournalVideoStatus, JournalVideoStatusResponse>( &API_HANDLER_JOURNAL::handleGetVideoStatus );
+    registerHandler<GetJournalFeed, JournalFeedResponse>( &API_HANDLER_JOURNAL::handleGetFeed );
+    registerHandler<GetUndoHistory, UndoHistoryResponse>( &API_HANDLER_JOURNAL::handleGetUndoHistory );
+    registerHandler<UndoEdits, UndoRedoResponse>( &API_HANDLER_JOURNAL::handleUndo );
+    registerHandler<RedoEdits, UndoRedoResponse>( &API_HANDLER_JOURNAL::handleRedo );
+
+    JOURNAL_FEED::Acquire( m_binding.editor == EDIT_JOURNAL::EDITOR::PCB ? "pcb" : "sch" );
 }
 
 
 API_HANDLER_JOURNAL::~API_HANDLER_JOURNAL()
 {
+    JOURNAL_FEED::Release();
+
     // Running videos finish on their own; their processes own the job state.
     for( auto& [id, job] : m_jobs )
         job->process = nullptr;
@@ -576,4 +588,195 @@ API_HANDLER_JOURNAL::handleGetVideoStatus( const HANDLER_CONTEXT<GetJournalVideo
     }
 
     return reply;
+}
+
+
+EDIT_JOURNAL* API_HANDLER_JOURNAL::recordingJournal() const
+{
+    wxString      path = m_binding.journalPath ? m_binding.journalPath() : wxString();
+    EDIT_JOURNAL* live = m_binding.liveJournal ? m_binding.liveJournal() : nullptr;
+
+    if( live && live->IsOpen() && !path.IsEmpty() && live->GetPath() == path )
+        return live;
+
+    return nullptr;
+}
+
+
+HANDLER_RESULT<JournalFeedResponse> API_HANDLER_JOURNAL::handleGetFeed( const HANDLER_CONTEXT<GetJournalFeed>& aCtx )
+{
+    if( HANDLER_RESULT<bool> valid = checkDocument( aCtx.Request.document() ); !valid )
+        return tl::unexpected( valid.error() );
+
+    std::string url = JOURNAL_FEED::Url();
+
+    if( url.empty() )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_INTERNAL_ERROR );
+        e.set_error_message( "the journal feed could not be started" );
+        return tl::unexpected( e );
+    }
+
+    JournalFeedResponse reply;
+    reply.set_url( url );
+    return reply;
+}
+
+
+UndoHistoryResponse API_HANDLER_JOURNAL::undoHistory() const
+{
+    UndoHistoryResponse reply;
+
+    if( m_binding.undoCount )
+        reply.set_undo_count( (uint32_t) std::max( 0, m_binding.undoCount() ) );
+
+    if( m_binding.redoCount )
+        reply.set_redo_count( (uint32_t) std::max( 0, m_binding.redoCount() ) );
+
+    if( reply.undo_count() && m_binding.nextUndo )
+        reply.set_next_undo( m_binding.nextUndo().ToStdString( wxConvUTF8 ) );
+
+    if( reply.redo_count() && m_binding.nextRedo )
+        reply.set_next_redo( m_binding.nextRedo().ToStdString( wxConvUTF8 ) );
+
+    return reply;
+}
+
+
+HANDLER_RESULT<UndoHistoryResponse>
+API_HANDLER_JOURNAL::handleGetUndoHistory( const HANDLER_CONTEXT<GetUndoHistory>& aCtx )
+{
+    if( HANDLER_RESULT<bool> valid = checkDocument( aCtx.Request.document() ); !valid )
+        return tl::unexpected( valid.error() );
+
+    return undoHistory();
+}
+
+
+HANDLER_RESULT<UndoRedoResponse> API_HANDLER_JOURNAL::handleUndo( const HANDLER_CONTEXT<UndoEdits>& aCtx )
+{
+    return undoRedo( aCtx.Request.document(), aCtx.Request.count(), false );
+}
+
+
+HANDLER_RESULT<UndoRedoResponse> API_HANDLER_JOURNAL::handleRedo( const HANDLER_CONTEXT<RedoEdits>& aCtx )
+{
+    return undoRedo( aCtx.Request.document(), aCtx.Request.count(), true );
+}
+
+
+HANDLER_RESULT<UndoRedoResponse> API_HANDLER_JOURNAL::undoRedo( const DocumentSpecifier& aDocument, uint32_t aCount,
+                                                                bool aRedo )
+{
+    if( HANDLER_RESULT<bool> valid = checkDocument( aDocument ); !valid )
+        return tl::unexpected( valid.error() );
+
+    const std::function<void()>& step = aRedo ? m_binding.redo : m_binding.undo;
+    const std::function<int()>&  count = aRedo ? m_binding.redoCount : m_binding.undoCount;
+
+    if( !step || !count )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_UNIMPLEMENTED );
+        e.set_error_message( "this editor has no undo history" );
+        return tl::unexpected( e );
+    }
+
+    if( m_binding.isBusy && m_binding.isBusy() )
+    {
+        ApiResponseStatus e;
+        e.set_status( ApiStatusCode::AS_BUSY );
+        e.set_error_message( "the editor is busy; finish the active tool or dialog first" );
+        return tl::unexpected( e );
+    }
+
+    // Note where the journal stands, so the events written for these steps can be reported.
+    EDIT_JOURNAL* journal = recordingJournal();
+    int64_t       lastId = 0;
+
+    if( journal && journal->Flush( FLUSH_TIMEOUT_MS ) )
+    {
+        JOURNAL_REPLAYER replayer( m_binding.editor );
+
+        if( replayer.Open( journal->GetPath() ) && !replayer.GetEvents().empty() )
+            lastId = replayer.GetEvents().back().id;
+    }
+    else
+    {
+        journal = nullptr;
+    }
+
+    UndoRedoResponse reply;
+    uint32_t         wanted = std::max<uint32_t>( aCount, 1 );
+
+    while( reply.performed() < wanted && count() > 0 )
+    {
+        int before = count();
+        step();
+
+        // The editor refused (e.g. read-only content); stop rather than spin.
+        if( count() >= before )
+            break;
+
+        reply.set_performed( reply.performed() + 1 );
+    }
+
+    *reply.mutable_history() = undoHistory();
+
+    if( journal && recordingJournal() == journal && journal->Flush( FLUSH_TIMEOUT_MS ) )
+    {
+        JOURNAL_REPLAYER replayer( m_binding.editor );
+
+        if( replayer.Open( journal->GetPath() ) )
+        {
+            for( const JOURNAL_EVENT& event : replayer.GetEvents() )
+            {
+                if( event.id > lastId )
+                    packEvent( event, reply.add_events() );
+            }
+        }
+    }
+
+    return reply;
+}
+
+
+void API_JOURNAL_BINDING::BindUndo( EDA_BASE_FRAME* aFrame )
+{
+    isBusy = [aFrame]()
+    {
+        return !aFrame->CanAcceptApiCommands();
+    };
+
+    undoCount = [aFrame]()
+    {
+        return aFrame->GetUndoCommandCount();
+    };
+
+    redoCount = [aFrame]()
+    {
+        return aFrame->GetRedoCommandCount();
+    };
+
+    nextUndo = [aFrame]()
+    {
+        return aFrame->GetUndoActionDescription();
+    };
+
+    nextRedo = [aFrame]()
+    {
+        return aFrame->GetRedoActionDescription();
+    };
+
+    // Runs the editor's own Undo and Redo, which also update the view and journal the step.
+    undo = [aFrame]()
+    {
+        aFrame->GetToolManager()->RunAction( ACTIONS::undo );
+    };
+
+    redo = [aFrame]()
+    {
+        aFrame->GetToolManager()->RunAction( ACTIONS::redo );
+    };
 }

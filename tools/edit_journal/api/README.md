@@ -1,8 +1,12 @@
 # Edit journal over the IPC API
 
-The edit-journal fork adds six commands to the KiCad IPC API, so a script or an agent can read
-the edit history of the open board or schematic and render it, without the replay window.
-They are defined in `api/proto/common/commands/journal_commands.proto`.
+The edit-journal fork adds commands to the KiCad IPC API so a script or an agent can read the
+edit history of the open board or schematic, render it, follow edits live, undo and redo, and
+wire schematic pins. The journal, feed and undo commands are in
+`api/proto/common/commands/journal_commands.proto`; the wiring commands are in
+`api/proto/schematic/schematic_wiring_commands.proto`.
+
+## History
 
 | Command | Returns |
 |---|---|
@@ -21,13 +25,43 @@ by a person or through the API, is already listed.
 Edits made through the stock API commands (`CreateItems`, `UpdateItems`, `DeleteItems`,
 commits) are journaled like edits made by hand.
 
+## Change feed, undo and redo
+
+| Command | Returns |
+|---|---|
+| `GetJournalFeed` | The url of an nng pub0 socket. Subscribe (sub0, empty topic) and each journal event arrives as a `JournalFeedEvent` once written: editor, journal file, the event, and for a commit the ids, types and change kinds of the items it changed |
+| `GetUndoHistory` | Undo and redo counts and the labels of the next undo and redo |
+| `UndoEdits`, `RedoEdits` | Run the editor's own Undo or Redo up to `count` times. Return the steps done, the new history, and the journal events written |
+
+The board and schematic editors each have their own feed; ask each document for its url.
+Messages published before the subscription takes effect are lost, so after subscribing, read
+`GetJournalEvents` from the last id you know (`Journal.follow(catch_up_after=...)` does this).
+The feed and the reported events need recording on; undo and redo work either way. Undo and
+redo are refused with `AS_BUSY` while an interactive tool or dialog is active.
+
+## Schematic wiring
+
+| Command | Returns |
+|---|---|
+| `GetSymbolPins` | A symbol's pins on its sheet: number, name, connection point, the direction the pin leaves the symbol, electrical type, net |
+| `ConnectPins` | Draws a wire between two pins on the same sheet: a stub out of each pin, joined by at most two segments, or one straight wire when the pins face each other. Adds junctions where the wire lands on another wire |
+| `ConnectPinToNet` | Draws a short wire out of a pin and puts a local or global label with the net name at its end |
+
+Symbols are named by KIID and pins by number. Each command is one undoable edit and is
+journaled. Routes are orthogonal but do not avoid other items, so run ERC afterwards. The
+reply's `net` is the net the pin ended up on. With KiCad 11's connectivity engine, reading a
+net rebuilds connectivity first, as `GetSchematicNetlist` does; while the editor is busy,
+nets are left empty. These commands are served by the schematic editor in the GUI; they are not
+yet registered by `kicad-cli api-server`.
+
 ## Setup
 
 1. In KiCad, turn on Preferences > Plugins > Enable KiCad API, and edit journal recording
    (`"edit_journal": { "enabled": true }` in `kicad_common.json`).
 2. Open the board or schematic. The journal commands become available once a design is open.
-3. `pip install kicad-python` (0.9.x, the KiCad 10 client), then put this folder on `sys.path`.
-   `journal_commands_pb2.py` is generated; run `gen_python.sh` after changing the .proto.
+3. `pip install kicad-python` (0.9.x), then put this folder on `sys.path`.
+   `journal_commands_pb2.py` and `schematic_wiring_commands_pb2.py` are generated; run
+   `gen_python.sh` after changing the .proto files.
 
 ## Python
 
@@ -49,6 +83,22 @@ status = journal.wait_video(job)
 
 `Journal.for_schematic()` does the same for the schematic editor; `state()` then returns every
 sheet file of the project and the `.kicad_pro` file.
+
+```python
+from kicad_journal import Journal, Wiring
+
+kicad = KiCad(timeout_ms=60000)
+sch = Journal.for_schematic(kicad)
+wiring = Wiring.for_schematic(kicad)
+
+pins = wiring.pins(symbol_id)                          # positions, directions, nets
+wiring.connect_pins(r1_id, "2", r2_id, "1")
+wiring.connect_to_net(u1_id, "7", "SDA", global_label=True)
+
+sch.undo()                                             # the last edit, as Ctrl+Z
+for event in sch.follow(catch_up_after=last_id):       # every edit, by anyone, as it happens
+    print(event.event.label, [c.id.value for c in event.changes])
+```
 
 ## Notes
 

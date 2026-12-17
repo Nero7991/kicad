@@ -245,6 +245,7 @@ set( QA_EESCHEMA_SRCS
     test_history_autosave_legacy.cpp
     test_sch_api_enums.cpp
     test_sch_api_handler.cpp
+    test_sch_api_wiring.cpp
     test_sch_api_annotation.cpp
     test_sch_api_hittest.cpp
     test_sch_api_proto.cpp

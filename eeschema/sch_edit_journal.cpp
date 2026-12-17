@@ -46,6 +46,8 @@
 #include <wildcards_and_files_ext.h>
 
 #include <api/api_handler_journal.h>
+#include <api/api_handler_sch_wiring.h>
+#include <api/sch_context.h>
 #include <api/api_server.h>
 #include <pgm_base.h>
 #include <sch_journal_applier.h>
@@ -90,10 +92,12 @@ wxString projectDir( const SCHEMATIC& aSchematic )
 }
 
 
-std::unique_ptr<API_HANDLER_JOURNAL> s_apiHandler;
+std::unique_ptr<API_HANDLER_JOURNAL>    s_apiHandler;
+std::unique_ptr<API_HANDLER_SCH_WIRING> s_wiringHandler;
 
 
-/// Serve the journal commands of the IPC API for aFrame's schematic until the frame closes.
+/// Serve the journal, undo and wiring commands of the IPC API for aFrame's schematic until the
+/// frame closes.
 void registerApi( SCH_EDIT_FRAME* aFrame )
 {
     if( s_apiHandler )
@@ -125,8 +129,13 @@ void registerApi( SCH_EDIT_FRAME* aFrame )
         return std::make_unique<SCH_JOURNAL_APPLIER>();
     };
 
+    binding.BindUndo( aFrame );
+
     s_apiHandler = std::make_unique<API_HANDLER_JOURNAL>( std::move( binding ) );
     Pgm().GetApiServer().RegisterHandler( s_apiHandler.get() );
+
+    s_wiringHandler = std::make_unique<API_HANDLER_SCH_WIRING>( CreateSchFrameContext( aFrame ) );
+    Pgm().GetApiServer().RegisterHandler( s_wiringHandler.get() );
 }
 
 
@@ -137,6 +146,12 @@ void deregisterApi()
 
     Pgm().GetApiServer().DeregisterHandler( s_apiHandler.get() );
     s_apiHandler.reset();
+
+    if( s_wiringHandler )
+    {
+        Pgm().GetApiServer().DeregisterHandler( s_wiringHandler.get() );
+        s_wiringHandler.reset();
+    }
 }
 
 

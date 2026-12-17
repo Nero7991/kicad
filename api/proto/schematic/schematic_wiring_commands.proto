@@ -1,0 +1,141 @@
+/*
+ * This program source code file is part of KiCad, a free EDA CAD application.
+ *
+ * Copyright The KiCad Developers, see AUTHORS.txt for contributors.
+ *
+ * This program is free software: you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License as published by the
+ * Free Software Foundation, either version 3 of the License, or (at your
+ * option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful, but
+ * WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+ * General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License along
+ * with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+
+/*
+ * Wiring commands for the schematic editor (edit journal fork; not upstream).  They work on the
+ * open schematic: symbols are named by KIID, pins by number.  Each command is one undoable
+ * edit, journaled like any other.  Routes are orthogonal and do not avoid other items; check
+ * the result with ERC.
+ */
+
+syntax = "proto3";
+
+package kiapi.schematic.commands;
+
+import "common/types/base_types.proto";
+
+
+// Which way a pin leaves its symbol, toward the outside (KiCad's y axis points down)
+enum PinExitDirection
+{
+  PED_UNKNOWN = 0;
+  PED_LEFT    = 1;
+  PED_RIGHT   = 2;
+  PED_UP      = 3;
+  PED_DOWN    = 4;
+}
+
+// Returns SymbolPinsResponse
+message GetSymbolPins
+{
+  // header.document: the schematic
+  kiapi.common.types.ItemHeader header = 1;
+
+  kiapi.common.types.KIID symbol = 2;
+}
+
+message SymbolPin
+{
+  string number = 1;
+  string name = 2;
+
+  // The connection point, in schematic coordinates
+  kiapi.common.types.Vector2 position = 3;
+
+  PinExitDirection direction = 4;
+
+  // Electrical type, e.g. "input", "power_in", "passive"
+  string electrical_type = 5;
+
+  // The pin's net, when connectivity is known; empty otherwise
+  string net = 6;
+}
+
+message SymbolPinsResponse
+{
+  kiapi.common.types.KIID symbol = 1;
+
+  // The reference on the symbol's sheet, e.g. "R1"
+  string reference = 2;
+
+  // Sheet path of the symbol, human readable, e.g. "/" or "/power"
+  string sheet = 3;
+
+  // Pins of the symbol's unit on its sheet
+  repeated SymbolPin pins = 4;
+}
+
+message PinReference
+{
+  kiapi.common.types.KIID symbol = 1;
+
+  // Pin number, e.g. "1" or "A3"
+  string pin = 2;
+}
+
+// Returns WiringResponse.  Connects two pins with a wire.  Each pin first leaves its symbol
+// along its own direction for stub_length, then the stubs are joined with at most two segments.
+// Both symbols must be on the same sheet.
+message ConnectPins
+{
+  kiapi.common.types.ItemHeader header = 1;
+
+  PinReference from = 2;
+  PinReference to = 3;
+
+  // Length of the stub at each pin; 0 means 2.54 mm.  Stubs are skipped when the pins already
+  // face each other on one line.
+  kiapi.common.types.Distance stub_length = 4;
+}
+
+enum NetLabelKind
+{
+  NLK_UNKNOWN = 0;
+  NLK_LOCAL   = 1;  // A label that connects within its sheet
+  NLK_GLOBAL  = 2;  // A label that connects across the whole schematic
+}
+
+// Returns WiringResponse.  Draws a short wire out of a pin and puts a net label at its end, so the
+// pin joins every other item with that label.
+message ConnectPinToNet
+{
+  kiapi.common.types.ItemHeader header = 1;
+
+  PinReference pin = 2;
+
+  string net = 3;
+
+  NetLabelKind kind = 4;
+
+  // Length of the wire; 0 means 2.54 mm
+  kiapi.common.types.Distance stub_length = 5;
+}
+
+message WiringResponse
+{
+  // Wires, junctions and labels created, in that order
+  repeated kiapi.common.types.KIID created = 1;
+
+  // Points of the wire path, from the first pin
+  repeated kiapi.common.types.Vector2 path = 2;
+
+  // The net the pins ended up on, when connectivity is known
+  string net = 3;
+}

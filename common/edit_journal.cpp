@@ -96,6 +96,21 @@ static const char* kindName( int aKind )
 }
 
 
+static std::mutex                                      s_listenerMutex;
+static std::shared_ptr<EDIT_JOURNAL::WRITTEN_LISTENER> s_listener;
+
+
+void EDIT_JOURNAL::SetWrittenListener( WRITTEN_LISTENER aListener )
+{
+    std::lock_guard<std::mutex> lock( s_listenerMutex );
+
+    if( aListener )
+        s_listener = std::make_shared<WRITTEN_LISTENER>( std::move( aListener ) );
+    else
+        s_listener.reset();
+}
+
+
 EDIT_JOURNAL::EDIT_JOURNAL( EDITOR aEditor ) :
         m_editor( aEditor )
 {
@@ -656,6 +671,9 @@ void EDIT_JOURNAL::writerLoop()
             m_lastError = e.what();
         }
 
+        if( ok )
+            notifyWritten( *record );
+
         lock.lock();
         m_writing = false;
 
@@ -678,6 +696,53 @@ void EDIT_JOURNAL::writerLoop()
     }
 
     m_drained.notify_all();
+}
+
+
+void EDIT_JOURNAL::notifyWritten( const RECORD& aRecord )
+{
+    std::shared_ptr<WRITTEN_LISTENER> listener;
+
+    {
+        std::lock_guard<std::mutex> lock( s_listenerMutex );
+        listener = s_listener;
+    }
+
+    if( !listener )
+        return;
+
+    WRITTEN_EVENT event;
+    event.editor = m_editor;
+    event.path = m_path.ToStdString( wxConvUTF8 );
+    event.ts = aRecord.ts;
+    event.kind = kindName( static_cast<int>( aRecord.kind ) );
+    event.label = aRecord.label;
+
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        auto                        id = m_seqToId.find( aRecord.seq );
+
+        // A snapshot identical to the last one is not written again.
+        if( id == m_seqToId.end() )
+            return;
+
+        event.id = id->second;
+
+        if( auto ref = m_seqToId.find( aRecord.ref ); aRecord.ref && ref != m_seqToId.end() )
+            event.ref = ref->second;
+    }
+
+    for( const EDIT_JOURNAL_CHANGE& change : aRecord.changes )
+        event.items.push_back( { change.sheet, change.kiid, change.itemType, change.change } );
+
+    try
+    {
+        ( *listener )( event );
+    }
+    catch( const std::exception& e )
+    {
+        wxLogTrace( traceEditJournal, wxS( "Journal listener failed: %s" ), e.what() );
+    }
 }
 
 

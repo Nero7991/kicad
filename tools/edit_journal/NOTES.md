@@ -442,3 +442,32 @@ board); `UpdateItems` to move it; `PlaceFootprintFromLibrary`; DRC task with sch
 (4 violations); `GetJournalState` on both documents shows every change; `SaveDocument` on both
 adds a "Save" snapshot to each. Journal labels: "Placed symbol via API", "Modified items via
 API", "Created items via API", "Update Netlist", "Placed footprint via API".
+
+## Agent API: change feed, undo and redo, schematic wiring (2026-12-17)
+
+Three gaps found when driving 11 with an agent, filled without changing upstream handlers:
+
+- **Change feed.** `EDIT_JOURNAL::SetWrittenListener` is told of every event once the writer
+  thread has written it (so the event id is known). `JOURNAL_FEED` (`common/api/journal_feed.cpp`)
+  publishes each as a `JournalFeedEvent` on an nng pub0 socket; `GetJournalFeed` returns its url.
+  The feed is per editor (`api-feed-<pid>-pcb.sock`, `-sch.sock`) because `common` is linked into
+  each kiface; see `docs/debugging/2026-12-17_journal-feed-per-kiface.md`. A `Flush()` returns
+  only after the listener has run.
+- **Undo and redo.** `GetUndoHistory`, `UndoEdits`, `RedoEdits` in `API_HANDLER_JOURNAL`, bound
+  to the frame by `API_JOURNAL_BINDING::BindUndo`: counts and next labels from
+  `EDA_BASE_FRAME`, steps through `ACTIONS::undo` / `ACTIONS::redo` (synchronous `RunAction`),
+  busy when `CanAcceptApiCommands()` is false. Only the next label is public on the frame, so
+  the history reports counts and next labels, not the whole list.
+- **Schematic wiring.** `API_HANDLER_SCH_WIRING` (`eeschema/api/api_handler_sch_wiring.cpp`) on
+  upstream's `SCH_CONTEXT`, so it works on the GUI frame and on the headless context (tested
+  headless). A pin's exit direction is the sign of position minus pin root, which handles
+  rotated and mirrored symbols. Junctions come from `SCH_SCREEN::GetNeededJunctions`, which
+  needs the wires on the screen, so they are appended for the query and removed before the
+  commit stages them. Nets: see `docs/debugging/2026-12-17_wiring-nets-empty-with-engine.md`.
+  Registered with the journal handler in the GUI only; `kicad-cli api-server` would need hooks
+  in `eeschema.cpp` (not done).
+
+Verified: `ApiJournal` (feed, undo/redo, busy, unimplemented), `SchApiWiring` (routes, pins,
+connect two pins, connect to a named net, errors), and the live agent run: wiring nets, undo
+and redo on both editors with positions restored, and the feed delivering exactly the 15
+journal events of the run.

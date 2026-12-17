@@ -53,7 +53,7 @@ extern const wxChar* const traceEditJournal;
 struct EDIT_JOURNAL_CHANGE
 {
     std::string                kiid;
-    std::string                itemType; ///< KICAD_T name, e.g. "PCB_TRACE_T"
+    std::string                itemType; ///< item class name, e.g. "PCB_TRACK"
     std::string                change;   ///< "add" | "modify" | "delete"
     std::string                sheet;    ///< schematic screen file, relative to the project
     std::optional<std::string> before;   ///< absent on add
@@ -175,6 +175,36 @@ public:
     /// @return the database id of a session event, once written; 0 if unknown.
     int64_t EventIdForSeq( SEQ aSeq ) const;
 
+    /// An event as written, for listeners.  Item content is left out.
+    struct WRITTEN_EVENT
+    {
+        struct ITEM
+        {
+            std::string sheet;
+            std::string kiid;
+            std::string itemType;
+            std::string change;
+        };
+
+        EDITOR            editor = EDITOR::PCB;
+        std::string       path; ///< the journal file, UTF-8
+        int64_t           id = 0;
+        int64_t           ref = 0; ///< undo and redo: the commit's event id; 0 if unknown
+        double            ts = 0.0;
+        std::string       kind; ///< "commit" | "undo" | "redo" | "snapshot"
+        std::string       label;
+        std::vector<ITEM> items;
+    };
+
+    using WRITTEN_LISTENER = std::function<void( const WRITTEN_EVENT& )>;
+
+    /**
+     * Set the process-wide listener told of every event once it is written, by any journal.
+     * It runs on a writer thread, so it must be thread safe and quick.  Pass nullptr to remove
+     * it.  A Flush() returns only after the listener has seen the flushed events.
+     */
+    static void SetWrittenListener( WRITTEN_LISTENER aListener );
+
 private:
     enum class KIND
     {
@@ -197,6 +227,7 @@ private:
 
     SEQ  enqueue( std::unique_ptr<RECORD> aRecord );
     void writerLoop();
+    void notifyWritten( const RECORD& aRecord );
     bool write( const RECORD& aRecord );
     struct ENCODED_FILE
     {

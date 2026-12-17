@@ -33,6 +33,12 @@
 #include <pcb_track.h>
 #include <undo_redo_container.h>
 
+#include <chrono>
+#include <thread>
+
+#include <nng/nng.h>
+#include <nng/protocol/pubsub0/sub.h>
+
 using kiapi::common::types::DocumentSpecifier;
 
 
@@ -70,6 +76,42 @@ struct API_JOURNAL_FIXTURE
             static_cast<PCB_JOURNAL_APPLIER&>( aApplier ).RefillZones();
         };
         binding.cliPath = wxS( "/nonexistent/kicad-cli" );
+
+        // A fake editor history: undo and redo log to the journal as the editors' hooks do.
+        binding.isBusy = [this]()
+        {
+            return m_busy;
+        };
+        binding.undoCount = [this]()
+        {
+            return (int) m_undoStack.size();
+        };
+        binding.redoCount = [this]()
+        {
+            return (int) m_redoStack.size();
+        };
+        binding.nextUndo = [this]()
+        {
+            return m_undoStack.back().first;
+        };
+        binding.nextRedo = [this]()
+        {
+            return m_redoStack.back().first;
+        };
+        binding.undo = [this]()
+        {
+            auto step = m_undoStack.back();
+            m_undoStack.pop_back();
+            m_redoStack.push_back( step );
+            m_journal->LogUndo( step.first, step.second );
+        };
+        binding.redo = [this]()
+        {
+            auto step = m_redoStack.back();
+            m_redoStack.pop_back();
+            m_undoStack.push_back( step );
+            m_journal->LogRedo( step.first, step.second );
+        };
 
         m_handler = std::make_unique<API_HANDLER_JOURNAL>( std::move( binding ) );
         m_journalPath = m_path;
@@ -134,7 +176,7 @@ struct API_JOURNAL_FIXTURE
 
         PICKED_ITEMS_LIST added;
         added.PushItem( ITEM_PICKER( nullptr, m_track, UNDO_REDO::NEWITEM ) );
-        m_journal->LogCommit( wxS( "Add Track" ), PCB_EDIT_JOURNAL::BuildChanges( added ) );
+        EDIT_JOURNAL::SEQ addSeq = m_journal->LogCommit( wxS( "Add Track" ), PCB_EDIT_JOURNAL::BuildChanges( added ) );
 
         std::unique_ptr<EDA_ITEM> image( m_track->Clone() );
         m_track->Move( VECTOR2I( pcbIUScale.mmToIU( 1 ), 0 ) );
@@ -146,6 +188,10 @@ struct API_JOURNAL_FIXTURE
         EDIT_JOURNAL::SEQ moveSeq = m_journal->LogCommit( wxS( "Move" ), PCB_EDIT_JOURNAL::BuildChanges( moved ) );
 
         m_journal->LogUndo( wxS( "Move" ), moveSeq );
+
+        // The editor's history after this: Add Track can be undone, Move redone.
+        m_undoStack = { { wxS( "Add Track" ), addSeq } };
+        m_redoStack = { { wxS( "Move" ), moveSeq } };
     }
 
     SETTINGS_MANAGER                     m_settingsManager;
@@ -156,6 +202,10 @@ struct API_JOURNAL_FIXTURE
     std::unique_ptr<API_HANDLER_JOURNAL> m_handler;
     wxString                             m_path;
     wxString                             m_journalPath;
+
+    bool                                                m_busy = false;
+    std::vector<std::pair<wxString, EDIT_JOURNAL::SEQ>> m_undoStack;
+    std::vector<std::pair<wxString, EDIT_JOURNAL::SEQ>> m_redoStack;
 };
 } // namespace
 
@@ -387,6 +437,156 @@ BOOST_AUTO_TEST_CASE( VideoRequestChecks )
     *status.mutable_document() = board();
     status.set_job_id( 12345 );
     BOOST_CHECK( !send( status, &statusReply ).has_value() );
+}
+
+// Undo and redo run the editor's own steps and report the journal events they wrote.
+BOOST_AUTO_TEST_CASE( UndoRedo )
+{
+    record();
+
+    GetUndoHistory      historyRequest;
+    UndoHistoryResponse history;
+    *historyRequest.mutable_document() = board();
+    BOOST_REQUIRE( send( historyRequest, &history ).has_value() );
+    BOOST_CHECK_EQUAL( history.undo_count(), 1u );
+    BOOST_CHECK_EQUAL( history.redo_count(), 1u );
+    BOOST_CHECK_EQUAL( history.next_undo(), "Add Track" );
+    BOOST_CHECK_EQUAL( history.next_redo(), "Move" );
+
+    GetJournalEvents      eventsRequest;
+    JournalEventsResponse events;
+    *eventsRequest.mutable_document() = board();
+    BOOST_REQUIRE( send( eventsRequest, &events ).has_value() );
+    BOOST_REQUIRE_EQUAL( events.events_size(), 4 );
+    int64_t addId = events.events( 1 ).id();
+    int64_t moveId = events.events( 2 ).id();
+
+    // More steps than the history holds: only one is done.
+    UndoEdits        undo;
+    UndoRedoResponse undone;
+    *undo.mutable_document() = board();
+    undo.set_count( 5 );
+    BOOST_REQUIRE( send( undo, &undone ).has_value() );
+    BOOST_CHECK_EQUAL( undone.performed(), 1u );
+    BOOST_CHECK_EQUAL( undone.history().undo_count(), 0u );
+    BOOST_CHECK_EQUAL( undone.history().redo_count(), 2u );
+    BOOST_CHECK_EQUAL( undone.history().next_redo(), "Add Track" );
+    BOOST_REQUIRE_EQUAL( undone.events_size(), 1 );
+    BOOST_CHECK_EQUAL( undone.events( 0 ).kind(), JEK_UNDO );
+    BOOST_CHECK_EQUAL( undone.events( 0 ).ref_event_id(), addId );
+
+    // Nothing left to undo is not an error.
+    BOOST_REQUIRE( send( undo, &undone ).has_value() );
+    BOOST_CHECK_EQUAL( undone.performed(), 0u );
+    BOOST_CHECK_EQUAL( undone.events_size(), 0 );
+
+    RedoEdits        redo;
+    UndoRedoResponse redone;
+    *redo.mutable_document() = board();
+    redo.set_count( 2 );
+    BOOST_REQUIRE( send( redo, &redone ).has_value() );
+    BOOST_CHECK_EQUAL( redone.performed(), 2u );
+    BOOST_CHECK_EQUAL( redone.history().undo_count(), 2u );
+    BOOST_CHECK_EQUAL( redone.history().next_undo(), "Move" );
+    BOOST_REQUIRE_EQUAL( redone.events_size(), 2 );
+    BOOST_CHECK_EQUAL( redone.events( 0 ).kind(), JEK_REDO );
+    BOOST_CHECK_EQUAL( redone.events( 0 ).ref_event_id(), addId );
+    BOOST_CHECK_EQUAL( redone.events( 1 ).ref_event_id(), moveId );
+
+    // A busy editor refuses, and nothing changes.
+    m_busy = true;
+    API_RESULT result = send( undo, &undone );
+    BOOST_REQUIRE( !result.has_value() );
+    BOOST_CHECK_EQUAL( result.error().status(), ApiStatusCode::AS_BUSY );
+    BOOST_CHECK_EQUAL( m_undoStack.size(), 2u );
+
+    // Another editor's document is not ours to undo.
+    m_busy = false;
+    undo.mutable_document()->set_type( kiapi::common::types::DOCTYPE_SCHEMATIC );
+    result = send( undo, &undone );
+    BOOST_REQUIRE( !result.has_value() );
+    BOOST_CHECK_EQUAL( result.error().status(), ApiStatusCode::AS_UNHANDLED );
+}
+
+
+// Without undo bindings the commands say so rather than pretend to succeed.
+BOOST_AUTO_TEST_CASE( UndoUnavailable )
+{
+    API_JOURNAL_BINDING binding;
+    binding.isOpenDocument = []( const DocumentSpecifier& )
+    {
+        return true;
+    };
+    API_HANDLER_JOURNAL handler( std::move( binding ) );
+
+    UndoEdits request;
+    *request.mutable_document() = board();
+
+    ApiRequest envelope;
+    envelope.mutable_message()->PackFrom( request );
+    API_RESULT result = handler.Handle( envelope );
+
+    BOOST_REQUIRE( !result.has_value() );
+    BOOST_CHECK_EQUAL( result.error().status(), ApiStatusCode::AS_UNIMPLEMENTED );
+}
+
+
+// Each written event is published on the feed, with the items a commit changed.
+BOOST_AUTO_TEST_CASE( ChangeFeed )
+{
+    record();
+    BOOST_REQUIRE( m_journal->Flush() );
+
+    GetJournalFeed      request;
+    JournalFeedResponse feed;
+    *request.mutable_document() = board();
+    BOOST_REQUIRE( send( request, &feed ).has_value() );
+    BOOST_REQUIRE( feed.url().rfind( "ipc://", 0 ) == 0 );
+    BOOST_CHECK( feed.url().find( "-pcb.sock" ) != std::string::npos );
+
+    nng_socket sub;
+    BOOST_REQUIRE_EQUAL( nng_sub0_open( &sub ), 0 );
+    BOOST_REQUIRE_EQUAL( nng_socket_set( sub, NNG_OPT_SUB_SUBSCRIBE, "", 0 ), 0 );
+    BOOST_REQUIRE_EQUAL( nng_socket_set_ms( sub, NNG_OPT_RECVTIMEO, 5000 ), 0 );
+    BOOST_REQUIRE_EQUAL( nng_dial( sub, feed.url().c_str(), nullptr, 0 ), 0 );
+
+    // The subscription reaches the publisher asynchronously.
+    std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
+
+    PCB_TRACK* track = new PCB_TRACK( m_board.get() );
+    track->SetEnd( VECTOR2I( pcbIUScale.mmToIU( 2 ), 0 ) );
+    m_board->Add( track );
+
+    PICKED_ITEMS_LIST added;
+    added.PushItem( ITEM_PICKER( nullptr, track, UNDO_REDO::NEWITEM ) );
+    m_journal->LogCommit( wxS( "Route Track" ), PCB_EDIT_JOURNAL::BuildChanges( added ) );
+    BOOST_REQUIRE( m_journal->Flush() );
+
+    char*  buffer = nullptr;
+    size_t size = 0;
+    BOOST_REQUIRE_EQUAL( nng_recv( sub, &buffer, &size, NNG_FLAG_ALLOC ), 0 );
+
+    JournalFeedEvent event;
+    BOOST_REQUIRE( event.ParseFromArray( buffer, (int) size ) );
+    nng_free( buffer, size );
+    nng_close( sub );
+
+    BOOST_CHECK_EQUAL( event.document_type(), kiapi::common::types::DOCTYPE_PCB );
+    BOOST_CHECK_EQUAL( event.journal_path(), m_path.ToStdString( wxConvUTF8 ) );
+    BOOST_CHECK_EQUAL( event.event().kind(), JEK_COMMIT );
+    BOOST_CHECK_EQUAL( event.event().label(), "Route Track" );
+    BOOST_CHECK( event.event().id() > 0 );
+    BOOST_REQUIRE_EQUAL( event.changes_size(), 1 );
+    BOOST_CHECK_EQUAL( event.changes( 0 ).id().value(), track->m_Uuid.AsStdString() );
+    BOOST_CHECK_EQUAL( event.changes( 0 ).change(), JCT_ADD );
+    BOOST_CHECK_EQUAL( event.changes( 0 ).item_type(), "PCB_TRACK" );
+
+    // The feed's id is the journal's: GetJournalEvents agrees.
+    GetJournalEvents      eventsRequest;
+    JournalEventsResponse events;
+    *eventsRequest.mutable_document() = board();
+    BOOST_REQUIRE( send( eventsRequest, &events ).has_value() );
+    BOOST_CHECK_EQUAL( events.events( events.events_size() - 1 ).id(), event.event().id() );
 }
 
 
