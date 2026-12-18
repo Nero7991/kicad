@@ -28,6 +28,7 @@ set( QA_API_SRCS
     test_api_run_action.cpp
     test_api_wizards.cpp
     test_api_journal.cpp
+    test_api_sch_wiring_e2e.cpp
     )
 
 add_executable( qa_api

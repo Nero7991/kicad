@@ -464,8 +464,8 @@ Three gaps found when driving 11 with an agent, filled without changing upstream
   rotated and mirrored symbols. Junctions come from `SCH_SCREEN::GetNeededJunctions`, which
   needs the wires on the screen, so they are appended for the query and removed before the
   commit stages them. Nets: see `docs/debugging/2026-12-17_wiring-nets-empty-with-engine.md`.
-  Registered with the journal handler in the GUI only; `kicad-cli api-server` would need hooks
-  in `eeschema.cpp` (not done).
+  Registered with the journal handler in the GUI. For `kicad-cli api-server`, see the next
+  section.
 
 Verified: `ApiJournal` (feed, undo/redo, busy, unimplemented), `SchApiWiring` (routes, pins,
 connect two pins, connect to a named net, errors), and the live agent run: wiring nets, undo
@@ -475,3 +475,17 @@ journal events of the run.
 Full `qa_api` passes on edit-journal-11, including upstream's API end-to-end tests. A failure of
 `ApiE2E/SaveDocumentAsSwitchesProject` was a stale lock file in `qa/data/pcbnew` from an earlier
 run, not a code change; see `docs/debugging/2026-12-17_e2e-saveas-stale-lock.md`.
+
+## Wiring commands on the headless API server (2026-12-18)
+
+`kicad-cli api-server` now serves `GetSymbolPins`, `ConnectPins` and `ConnectPinToNet`. The hook
+is in `eeschema/eeschema.cpp`: an `API_HANDLER_SCH_WIRING` on the same `HEADLESS_SCH_CONTEXT` as
+upstream's `API_HANDLER_SCH`, registered next to it when a schematic is opened or created and
+deregistered in `closeSchematic`. The journal and undo commands stay GUI only; headless there is
+no journal, and those requests get `AS_UNHANDLED`. `IFACE::HandleApiRequest` (the internal
+cross-kiface path) still goes only to `API_HANDLER_SCH`, as before.
+
+Verified: new `qa_api` suite `ApiSchWiringE2E` starts a real `kicad-cli api-server`, opens a copy
+of `qa/data/cli/basic_test`, reads J1's pins, labels J1.1 `HEADLESS_NET`, wires J1.1 to J2.1,
+checks both pins report the same net, checks an unknown symbol is an error, saves, and checks the
+file holds the label (47 assertions). Full `qa_api` and `SchApiWiring` pass.

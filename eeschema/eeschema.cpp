@@ -23,6 +23,7 @@
 
 #include <api/api_handler_sch.h>
 #include <api/api_handler_sch_libraries.h>
+#include <api/api_handler_sch_wiring.h>
 #include <api/api_handler_symbol.h>
 #include <api/api_server.h>
 #include <api/api_utils.h>
@@ -770,6 +771,7 @@ private:
     std::shared_ptr<HEADLESS_SYMBOL_EDITOR_CONTEXT> m_openSymbolContext;
     std::unique_ptr<API_HANDLER_SYMBOL>             m_openSymbolHandler;
     std::unique_ptr<API_HANDLER_SCH>          m_openHandler;
+    std::unique_ptr<API_HANDLER_SCH_WIRING>   m_openWiringHandler;
     std::unique_ptr<API_HANDLER_SCH_LIBRARIES> m_apiHandlerSchLibs;
 
 } kiface( "eeschema", KIWAY::FACE_SCH );
@@ -1144,6 +1146,14 @@ void IFACE::closeSchematic( KICAD_API_SERVER* aServer )
         m_openHandler.reset();
     }
 
+    if( m_openWiringHandler )
+    {
+        if( aServer )
+            aServer->DeregisterHandler( m_openWiringHandler.get() );
+
+        m_openWiringHandler.reset();
+    }
+
     m_openContext.reset();
 
     delete m_openSchematic;
@@ -1269,6 +1279,9 @@ bool IFACE::HandleApiOpenDocument( const DOCUMENT_SPEC& aSpec,
     m_openHandler = std::make_unique<API_HANDLER_SCH>( m_openContext );
     aServer->RegisterHandler( m_openHandler.get() );
 
+    m_openWiringHandler = std::make_unique<API_HANDLER_SCH_WIRING>( m_openContext );
+    aServer->RegisterHandler( m_openWiringHandler.get() );
+
     return true;
 }
 
@@ -1332,6 +1345,9 @@ bool IFACE::handleCreateSchematic( const wxString& aPath, KICAD_API_SERVER* aSer
 
     m_openHandler = std::make_unique<API_HANDLER_SCH>( m_openContext );
     aServer->RegisterHandler( m_openHandler.get() );
+
+    m_openWiringHandler = std::make_unique<API_HANDLER_SCH_WIRING>( m_openContext );
+    aServer->RegisterHandler( m_openWiringHandler.get() );
 
     return true;
 }

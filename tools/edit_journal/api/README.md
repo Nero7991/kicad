@@ -51,8 +51,9 @@ Symbols are named by KIID and pins by number. Each command is one undoable edit 
 journaled. Routes are orthogonal but do not avoid other items, so run ERC afterwards. The
 reply's `net` is the net the pin ended up on. With KiCad 11's connectivity engine, reading a
 net rebuilds connectivity first, as `GetSchematicNetlist` does; while the editor is busy,
-nets are left empty. These commands are served by the schematic editor in the GUI; they are not
-yet registered by `kicad-cli api-server`.
+nets are left empty. These commands are served by the schematic editor in the GUI and by
+`kicad-cli api-server` for a schematic opened with `OpenDocument` or created with
+`CreateDocument`. The journal commands are GUI only, since the headless server keeps no journal.
 
 ## Setup
 
