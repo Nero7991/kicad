@@ -25,6 +25,22 @@ PATH at run time; without it a PNG sequence is written instead.
 
 To run from the build directory, set `KICAD_RUN_FROM_BUILD_DIR=1`.
 
+### Installing on a desktop
+
+On a Linux desktop whose own libraries are too old for the build (for example Ubuntu 22.04),
+install it to a prefix and run it in the build image with the host's display:
+
+    mkdir -p ~/.local/opt/kicad-ej11
+    docker run --rm -u $(id -u):$(id -g) -v $PWD:$PWD -v ~/.local/opt/kicad-ej11:$HOME/.local/opt/kicad-ej11 \
+        -w $PWD/build/docker11 -e DESTDIR=$HOME/.local/opt/kicad-ej11 kicad-ej11-build ninja install/strip
+    tools/edit_journal/desktop/install.sh
+
+This adds a `kicad-ej11` command, menu entries and a desktop icon. `kicad-ej11 pcbnew file`
+starts one editor; `kicad-ej11 kicad-cli ...` runs the CLI. The launcher shares `/tmp/kicad`
+so API clients on the host can connect, and uses the host's KiCad libraries from
+`/usr/share/kicad`. Settings are kept in `~/.config/kicad/11.0`, apart from any installed KiCad.
+Create `~/.local/opt/kicad-ej11` before the first `docker run`, or Docker creates it as root.
+
 ## Recording
 
 Recording is off by default. Turn it on in either of these ways:

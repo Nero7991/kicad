@@ -1,0 +1,100 @@
+#!/bin/bash
+# Run the installed edit-journal KiCad 11 build on this desktop, inside the build image.
+#
+# The build targets Ubuntu 24.04 (wxWidgets 3.2), so on an older host it runs in the
+# kicad-ej11-build image with the host's X display, home directory and KiCad libraries.
+#
+# Usage: kicad-ej11 [program] [args...]
+#   program is kicad (default), eeschema, pcbnew, gerbview, pl_editor, bitmap2component,
+#   pcb_calculator or kicad-cli.  Example: kicad-ej11 pcbnew board.kicad_pcb
+#
+# Environment:
+#   KICAD_EJ11_PREFIX  install prefix on the host (default ~/.local/opt/kicad-ej11/usr/local)
+#   KICAD_EJ11_IMAGE   image to run in (default kicad-ej11-build)
+#   KICAD_EJ11_LIBS    host KiCad library root (default /usr/share/kicad)
+
+set -euo pipefail
+
+PREFIX=${KICAD_EJ11_PREFIX:-$HOME/.local/opt/kicad-ej11/usr/local}
+IMAGE=${KICAD_EJ11_IMAGE:-kicad-ej11-build}
+LIBS=${KICAD_EJ11_LIBS:-/usr/share/kicad}
+
+PROGRAMS="kicad eeschema pcbnew gerbview pl_editor bitmap2component pcb_calculator kicad-cli"
+PROGRAM=kicad
+
+if [ $# -gt 0 ] && [[ " $PROGRAMS " == *" $1 "* ]]; then
+    PROGRAM=$1
+    shift
+fi
+
+if [ ! -x "$PREFIX/bin/$PROGRAM" ]; then
+    echo "kicad-ej11: $PREFIX/bin/$PROGRAM not found; install the build first" >&2
+    exit 1
+fi
+
+: "${DISPLAY:?kicad-ej11: DISPLAY is not set}"
+
+# Seed settings for a first run: API server and edit journal on, first-run prompts off.
+CONFIG="$HOME/.config/kicad/11.0"
+
+if [ ! -e "$CONFIG/kicad_common.json" ]; then
+    mkdir -p "$CONFIG"
+    cat > "$CONFIG/kicad_common.json" <<'JSON'
+{
+  "api": { "enable_server": true },
+  "edit_journal": { "enabled": true },
+  "do_not_show_again": { "data_collection_prompt": true, "update_check_prompt": true }
+}
+JSON
+fi
+
+# API sockets live in /tmp/kicad; share it so host clients can connect.
+mkdir -p /tmp/kicad
+
+ARGS=(
+    --rm --init
+    --network host --ipc host
+    --user "$(id -u):$(id -g)"
+    --group-add video
+    --env DISPLAY="$DISPLAY"
+    --env HOME="$HOME"
+    --env USER="$USER"
+    --env XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+    --env NO_AT_BRIDGE=1
+    --env LD_LIBRARY_PATH=/usr/local/lib
+    --volume /tmp/.X11-unix:/tmp/.X11-unix:ro
+    --volume /tmp/kicad:/tmp/kicad
+    --volume "$HOME:$HOME"
+    --volume "$PREFIX:/usr/local"
+    --workdir "$PWD"
+)
+
+# Host libraries, mounted where the build looks for its stock libraries.
+for dir in symbols footprints 3dmodels; do
+    if [ -d "$LIBS/$dir" ]; then
+        mkdir -p "$PREFIX/share/kicad/$dir"
+        ARGS+=( --volume "$LIBS/$dir:/usr/local/share/kicad/$dir:ro" )
+    fi
+done
+
+for table in sym-lib-table fp-lib-table; do
+    if [ -f "$LIBS/template/$table" ] && [ ! -e "$PREFIX/share/kicad/template/$table" ]; then
+        # The host tables name the KiCad 10 variables; this build defines the KiCad 11 ones.
+        mkdir -p "$PREFIX/share/kicad/template"
+        sed 's/\${KICAD[0-9]*_/${KICAD11_/g' "$LIBS/template/$table" \
+            > "$PREFIX/share/kicad/template/$table"
+    fi
+done
+
+# Session bus, so GTK file dialogs and settings work.
+if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    ARGS+=( --env DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+            --env XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+            --volume "$XDG_RUNTIME_DIR:$XDG_RUNTIME_DIR" )
+fi
+
+if [ -t 0 ]; then
+    ARGS+=( -it )
+fi
+
+exec docker run "${ARGS[@]}" "$IMAGE" "/usr/local/bin/$PROGRAM" "$@"
