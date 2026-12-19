@@ -57,12 +57,31 @@ if [ ! -e "$CONFIG/kicad_common.json" ]; then
 JSON
 fi
 
+# Global library tables, as the setup wizard's default choice writes them: one row that chains to
+# the stock table in the install.  Without them every launch stops in the setup wizard, and the
+# API answers AS_NOT_READY until someone finishes it.
+for table in sym-lib-table fp-lib-table design-block-lib-table; do
+    if [ ! -e "$CONFIG/$table" ]; then
+        mkdir -p "$CONFIG"
+        {
+            echo "(${table//-/_}"
+            echo "  (version 7)"
+            if [ "$table" != design-block-lib-table ]; then
+                echo "  (lib (name \"KiCad\") (type \"Table\") (uri \"/usr/local/share/kicad/template/$table\") (options \"\") (descr \"KiCad Default Libraries\"))"
+            fi
+            echo ")"
+        } > "$CONFIG/$table"
+    fi
+done
+
 # API sockets live in /tmp/kicad, shared with the host so host clients can connect.
 mkdir -p /tmp/kicad
 
+# Host pid namespace: KiCad names its API and change-feed sockets in /tmp/kicad after its pid,
+# and every container would otherwise run it as the same pid.
 ARGS=(
     --rm --init
-    --network host --ipc host
+    --network host --ipc host --pid host
     --user "$(id -u):$(id -g)"
     --group-add video
     --env DISPLAY="${DISPLAY:-}"
