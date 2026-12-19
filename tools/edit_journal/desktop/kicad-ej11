@@ -5,8 +5,12 @@
 # kicad-ej11-build image with the host's X display, home directory and KiCad libraries.
 #
 # Usage: kicad-ej11 [program] [args...]
-#   program is kicad (default), eeschema, pcbnew, gerbview, pl_editor, bitmap2component,
-#   pcb_calculator or kicad-cli.  Example: kicad-ej11 pcbnew board.kicad_pcb
+#   program is kicad (default), eeschema, pcbnew, gerbview, pl_editor, pcb_calculator or
+#   kicad-cli.  Example: kicad-ej11 pcbnew board.kicad_pcb
+#   A link to this script named after a program runs that program (install.sh --default).
+#
+# The container sees $HOME, /tmp and the current directory at their own paths; files elsewhere
+# are not visible to it.
 #
 # Environment:
 #   KICAD_EJ11_PREFIX  install prefix on the host (default ~/.local/opt/kicad-ej11/usr/local)
@@ -19,10 +23,13 @@ PREFIX=${KICAD_EJ11_PREFIX:-$HOME/.local/opt/kicad-ej11/usr/local}
 IMAGE=${KICAD_EJ11_IMAGE:-kicad-ej11-build}
 LIBS=${KICAD_EJ11_LIBS:-/usr/share/kicad}
 
-PROGRAMS="kicad eeschema pcbnew gerbview pl_editor bitmap2component pcb_calculator kicad-cli"
+PROGRAMS="kicad eeschema pcbnew gerbview pl_editor pcb_calculator kicad-cli"
 PROGRAM=kicad
+INVOKED=$(basename "$0")
 
-if [ $# -gt 0 ] && [[ " $PROGRAMS " == *" $1 "* ]]; then
+if [[ " $PROGRAMS " == *" $INVOKED "* ]]; then
+    PROGRAM=$INVOKED
+elif [ $# -gt 0 ] && [[ " $PROGRAMS " == *" $1 "* ]]; then
     PROGRAM=$1
     shift
 fi
@@ -32,7 +39,9 @@ if [ ! -x "$PREFIX/bin/$PROGRAM" ]; then
     exit 1
 fi
 
-: "${DISPLAY:?kicad-ej11: DISPLAY is not set}"
+if [ "$PROGRAM" != kicad-cli ]; then
+    : "${DISPLAY:?kicad-ej11: DISPLAY is not set}"
+fi
 
 # Seed settings for a first run: API server and edit journal on, first-run prompts off.
 CONFIG="$HOME/.config/kicad/11.0"
@@ -48,7 +57,7 @@ if [ ! -e "$CONFIG/kicad_common.json" ]; then
 JSON
 fi
 
-# API sockets live in /tmp/kicad; share it so host clients can connect.
+# API sockets live in /tmp/kicad, shared with the host so host clients can connect.
 mkdir -p /tmp/kicad
 
 ARGS=(
@@ -56,18 +65,26 @@ ARGS=(
     --network host --ipc host
     --user "$(id -u):$(id -g)"
     --group-add video
-    --env DISPLAY="$DISPLAY"
+    --env DISPLAY="${DISPLAY:-}"
     --env HOME="$HOME"
     --env USER="$USER"
     --env XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
     --env NO_AT_BRIDGE=1
     --env LD_LIBRARY_PATH=/usr/local/lib
-    --volume /tmp/.X11-unix:/tmp/.X11-unix:ro
-    --volume /tmp/kicad:/tmp/kicad
+    --volume /tmp:/tmp
     --volume "$HOME:$HOME"
     --volume "$PREFIX:/usr/local"
     --workdir "$PWD"
 )
+
+# Share the current directory too, unless it is a system path the image needs for itself.
+case "$PWD/" in
+    "$HOME"/* | /tmp/*) ;;
+    / | /usr/* | /etc/* | /bin/* | /sbin/* | /lib*/* | /proc/* | /sys/* | /dev/* | /run/* | /var/* | /boot/*)
+        echo "kicad-ej11: $PWD is not shared with the container; use paths under \$HOME or /tmp" >&2
+        ;;
+    *) ARGS+=( --volume "$PWD:$PWD" ) ;;
+esac
 
 # Host libraries, mounted where the build looks for its stock libraries.
 for dir in symbols footprints 3dmodels; do

@@ -36,9 +36,16 @@ install it to a prefix and run it in the build image with the host's display:
     tools/edit_journal/desktop/install.sh
 
 This adds a `kicad-ej11` command, menu entries and a desktop icon. `kicad-ej11 pcbnew file`
-starts one editor; `kicad-ej11 kicad-cli ...` runs the CLI. The launcher shares `/tmp/kicad`
-so API clients on the host can connect, and uses the host's KiCad libraries from
+starts one editor; `kicad-ej11 kicad-cli ...` runs the CLI. The container sees `$HOME`, `/tmp`
+and the current directory at their own paths, so host API clients reach `/tmp/kicad` and
+scripts can use temporary directories. It uses the host's KiCad libraries from
 `/usr/share/kicad`. Settings are kept in `~/.config/kicad/11.0`, apart from any installed KiCad.
+
+`install.sh --default` makes this build the user's default KiCad: `kicad`, `eeschema`, `pcbnew`,
+`gerbview`, `pl_editor`, `pcb_calculator` and `kicad-cli` in `~/.local/bin` link to the launcher,
+the `org.kicad.*` menu entries and file associations open it, and a packaged KiCad stays
+available as `kicad10`, `kicad10-cli` and a "KiCad 10" menu entry. `install.sh --remove-default`
+undoes it. Files saved by KiCad 11 cannot be opened by KiCad 10.
 Create `~/.local/opt/kicad-ej11` before the first `docker run`, or Docker creates it as root.
 
 ## Recording
