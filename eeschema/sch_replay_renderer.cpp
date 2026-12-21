@@ -94,12 +94,16 @@ BOX2I SCH_REPLAY_RENDERER::Extents()
 
 wxImage SCH_REPLAY_RENDERER::Render( const BOX2I& aFraming, const std::vector<KIID>& aHighlight )
 {
-    SCH_SCREEN* s = screen();
+    SCHEMATIC* schematic = m_applier.GetSchematic();
 
-    if( !s )
+    if( !schematic )
         return wxImage();
 
-    return RenderScreen( *m_applier.GetSchematic(), s, aFraming, m_width, m_height, nullptr, aHighlight );
+    // The sheet may not exist at this event (added later, or deleted): show it empty.
+    SCH_SCREEN  empty( schematic );
+    SCH_SCREEN* s = screen();
+
+    return RenderScreen( *schematic, s ? s : &empty, aFraming, m_width, m_height, nullptr, aHighlight );
 }
 
 

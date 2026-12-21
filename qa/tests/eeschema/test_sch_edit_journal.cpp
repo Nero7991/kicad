@@ -23,7 +23,9 @@
 #include <wx/filename.h>
 
 #include <qa_utils/wx_utils/unit_test_utils.h>
+#include <eeschema_settings.h>
 #include <journal_replayer.h>
+#include <kiface_base.h>
 #include <lib_symbol.h>
 #include <locale_io.h>
 #include <pgm_base.h>
@@ -37,6 +39,7 @@
 #include <sys/stat.h>
 #include <sch_edit_journal.h>
 #include <sch_journal_applier.h>
+#include <sch_replay_renderer.h>
 #include <sch_line.h>
 #include <sch_screen.h>
 #include <sch_symbol.h>
@@ -526,6 +529,92 @@ BOOST_AUTO_TEST_CASE( SheetDeleteUndoRestoresContent )
     auto actual = itemStates( *replay.GetSchematic() );
     BOOST_CHECK_EQUAL( expected.size(), actual.size() );
     BOOST_CHECK( expected == actual );
+}
+
+
+// A video of one sub-sheet must survive events at which that sheet does not exist: it shows an
+// empty sheet there instead of failing.
+BOOST_AUTO_TEST_CASE( VideoOfSheetMissingAtSomeEvents )
+{
+    LOCALE_IO dummy;
+
+    // The painter reads the editor settings through the kiface.
+    struct SETTINGS_GUARD
+    {
+        APP_SETTINGS_BASE* previous = Kiface().KifaceSettings();
+        SETTINGS_GUARD() { Kiface().InitSettings( GetAppSettings<EESCHEMA_SETTINGS>( "eeschema" ) ); }
+        ~SETTINGS_GUARD() { Kiface().InitSettings( previous ); }
+    } settingsGuard;
+
+    SCH_JOURNAL_APPLIER live;
+    BOOST_REQUIRE( live.LoadState( projectFiles() ) );
+    SCHEMATIC&  sch = *live.GetSchematic();
+    SCH_SCREEN* root = sch.RootScreen();
+
+    EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::SCH );
+    BOOST_REQUIRE( journal.Open( m_path ) );
+    journal.LogSnapshot( wxS( "Open" ), live.SaveState() );
+
+    PICKED_ITEMS_LIST deleted;
+    std::string       key;
+
+    for( SCH_ITEM* item : root->Items().OfType( SCH_SHEET_T ) )
+    {
+        key = SCH_EDIT_JOURNAL::ScreenKey( static_cast<SCH_SHEET*>( item )->GetScreen(), sch );
+        deleted.PushItem( ITEM_PICKER( root, item, UNDO_REDO::DELETED ) );
+    }
+
+    BOOST_REQUIRE( !key.empty() );
+    EDIT_JOURNAL::SEQ del = journal.LogCommit( wxS( "Delete Sheets" ), SCH_EDIT_JOURNAL::BuildChanges( deleted, sch ) );
+    journal.LogUndo( wxS( "Delete Sheets" ), del );
+    journal.Flush();
+
+    JOURNAL_REPLAYER    replayer( EDIT_JOURNAL::EDITOR::SCH );
+    SCH_JOURNAL_APPLIER replay;
+    BOOST_REQUIRE( replayer.Open( m_path ) );
+    replayer.SetApplier( &replay );
+
+    SCH_REPLAY_RENDERER renderer( replay, key, 320, 240 );
+
+    BOOST_REQUIRE( replayer.SeekTo( 0 ) );
+    BOX2I framing = renderer.Extents();
+    BOOST_REQUIRE_GT( framing.GetWidth(), 0 );
+
+    auto uniform = []( const wxImage& aImage )
+    {
+        const unsigned char* data = aImage.GetData();
+        size_t               bytes = (size_t) aImage.GetWidth() * aImage.GetHeight() * 3;
+
+        for( size_t ii = 3; ii < bytes; ++ii )
+        {
+            if( data[ii] != data[ii - 3] )
+                return false;
+        }
+
+        return true;
+    };
+
+    BOOST_CHECK( !uniform( renderer.Render( framing, {} ) ) );
+
+    BOOST_REQUIRE( replayer.SeekTo( 1 ) );
+    wxImage missing = renderer.Render( framing, {} );
+    BOOST_REQUIRE( missing.IsOk() );
+    BOOST_CHECK_EQUAL( missing.GetWidth(), 320 );
+    BOOST_CHECK_EQUAL( missing.GetHeight(), 240 );
+    BOOST_CHECK( uniform( missing ) );
+
+    // Whole export over the same events (a PNG sequence when there is no ffmpeg).
+    wxString              dir = m_path + wxS( "_video" );
+    JOURNAL_VIDEO_OPTIONS options;
+    wxString              message;
+
+    BOOST_REQUIRE( wxFileName::Mkdir( dir ) );
+    options.path = dir + wxS( "/sheet.mp4" );
+    options.width = 320;
+    options.height = 240;
+
+    BOOST_CHECK_MESSAGE( ExportJournalVideo( replayer, renderer, options, nullptr, &message ), message );
+    wxFileName::Rmdir( dir, wxPATH_RMDIR_RECURSIVE );
 }
 
 

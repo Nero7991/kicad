@@ -542,6 +542,7 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
 
         if( !frame.IsOk() )
         {
+            note = wxString::Format( wxS( "event %lld could not be drawn" ), (long long) events[ii].id );
             ok = false;
             break;
         }
