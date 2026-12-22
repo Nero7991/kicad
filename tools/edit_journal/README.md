@@ -107,6 +107,7 @@ The replay window works on a private copy of the design; the open document is ne
     kicad-cli sch replay --list project.kicad_journal
     kicad-cli sch replay --to-event 40 -o schematic_at_40/ project.kicad_journal
     kicad-cli sch replay --video sheet.mp4 --sheet power.kicad_sch project.kicad_journal
+    kicad-cli sch replay --video all.mp4 --follow --overlay project.kicad_journal
 
 | Option | Meaning |
 |---|---|
@@ -118,9 +119,10 @@ The replay window works on a private copy of the design; the open document is ne
 | `--size WxH` | Video size, default 1920x1080 (rounded to even numbers) |
 | `--events-per-second N` | Playback speed, default 10 |
 | `--real-time` | Use the recorded timing instead, idle gaps capped at 2 s |
-| `--overlay` | Draw the event label, time and counter on each frame |
+| `--overlay` | Draw the event label, time, sheet (schematic) and counter on each frame |
 | `--no-refill` | Board only: skip zone refill (faster) |
 | `--sheet FILE` | Schematic only: sheet file to render, `/` for the root sheet |
+| `--follow` | Schematic only: show the sheet each event changed, at least 1 s per visit; not with `--sheet` |
 
 Replay output never replaces the project's own files: `pcb replay -o` refuses the project's
 board and `sch replay -o` refuses the project folder. Sheets stored outside the project folder
@@ -142,7 +144,11 @@ kicad-python.
 - The replay window never shows the ratsnest.
 - Zones are refilled during replay. The refilled polygons can differ slightly from fills
   stored in an older file even when the outlines are identical.
-- Schematic videos show one sheet at a time.
+- Schematic videos show one sheet at a time. `--follow` switches to the sheet being edited; the
+  export dialog in the replay window has no such option yet for its offscreen renderer.
+- Journals recorded before 2026-12-22 lack the library symbol of parts placed on a sub-sheet.
+  Replay takes it from the next snapshot that has it; a part that was removed before any
+  snapshot can still show as "??".
 - Canvas capture requires the OpenGL canvas.
 
 ## Tests

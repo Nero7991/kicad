@@ -281,11 +281,27 @@ std::string SCH_EDIT_JOURNAL::FormatItem( SCH_ITEM* aItem, SCH_SCREEN* aScreen, 
         return std::string();
 
     // The selection formatter is what the clipboard uses; with aForClipboard false it writes
-    // exactly what the file would, including every symbol instance.  The path is only consulted
-    // for clipboard output but must be valid.
-    SCH_SCREEN*    screen = aScreen;
-    SCH_SCREEN     detached( &aSchematic );
-    SCH_SHEET_PATH path = aSchematic.Hierarchy().front();
+    // exactly what the file would, including every symbol instance.  It takes library symbols
+    // from the screen the path ends in, so that must be the item's own.  A scratch sheet with an
+    // empty screen stands in when the screen is not in the hierarchy (a deleted sheet) or its
+    // definition must not be used.
+    SCH_SHEET scratchSheet;
+    scratchSheet.SetScreen( new SCH_SCREEN( &aSchematic ) );
+
+    SCH_SHEET_PATH path;
+    path.push_back( &scratchSheet );
+
+    bool detached = true;
+
+    for( const SCH_SHEET_PATH& candidate : aSchematic.Hierarchy() )
+    {
+        if( aScreen && candidate.LastScreen() == aScreen )
+        {
+            path = candidate;
+            detached = false;
+            break;
+        }
+    }
 
     STRING_FORMATTER   formatter;
     SCH_IO_KICAD_SEXPR io;
@@ -300,16 +316,18 @@ std::string SCH_EDIT_JOURNAL::FormatItem( SCH_ITEM* aItem, SCH_SCREEN* aScreen, 
 
         // Pre-edit images use their own copy too: "Update Symbols from Library" replaces the
         // screen's definition under the same name before the journal sees the commit.
-        if( aScreen && ( aOwnLibSymbol || !aScreen->GetLibSymbols().count( name ) ) && symbol->GetLibSymbolRef() )
+        if( aScreen && ( detached || aOwnLibSymbol || !aScreen->GetLibSymbols().count( name ) )
+            && symbol->GetLibSymbolRef() )
         {
             formatter.Print( "(lib_symbols" );
             SCH_IO_KICAD_SEXPR_LIB_CACHE::SaveSymbol( symbol->GetLibSymbolRef().get(), formatter, name, false );
             formatter.Print( ")" );
-            screen = &detached;
+            path.clear();
+            path.push_back( &scratchSheet );
         }
     }
 
-    SCH_SELECTION selection( screen );
+    SCH_SELECTION selection( path.LastScreen() );
     selection.Add( aItem );
 
     io.Format( &selection, &path, aSchematic, &formatter, false );

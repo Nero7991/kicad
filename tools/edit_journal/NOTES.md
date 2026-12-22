@@ -489,3 +489,17 @@ Verified: new `qa_api` suite `ApiSchWiringE2E` starts a real `kicad-cli api-serv
 of `qa/data/cli/basic_test`, reads J1's pins, labels J1.1 `HEADLESS_NET`, wires J1.1 to J2.1,
 checks both pins report the same net, checks an unknown symbol is an error, saves, and checks the
 file holds the label (47 assertions). Full `qa_api` and `SchApiWiring` pass.
+
+## Library symbols on sub-sheets, and videos that follow the edits (2026-12-22)
+
+`SCH_IO_KICAD_SEXPR::Format( SCH_SELECTION*, path )` takes library symbols from the screen `path`
+ends in. `FormatItem` passed the root sheet's path, so a symbol on a sub-sheet was recorded
+without its definition unless the root sheet used the same part. It now passes the path of the
+item's own screen, or a scratch sheet with an empty screen when the symbol's own copy is written
+(which also stops the definition being written twice). For journals already recorded,
+`SCH_JOURNAL_APPLIER::findDefinition` reads it from the next snapshot. See
+`docs/debugging/2026-12-22_replay-unknown-symbols-on-sub-sheets.md`.
+
+`sch replay --video --follow` shows the sheet each event changed (`JournalFollowedSheets`): it
+switches only when an event leaves the current sheet untouched, each sheet has its own fixed
+camera, and each visit lasts at least `minVisit` (1 s). `--overlay` names the sheet.

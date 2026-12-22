@@ -47,5 +47,6 @@ public:
     bool     m_realTime;
     bool     m_overlay;
     bool     m_refillZones;
-    wxString m_sheet; ///< schematic sheet file to render, relative to the project
+    wxString m_sheet;  ///< schematic sheet file to render, relative to the project
+    bool     m_follow; ///< show the schematic sheet each event changed instead of m_sheet
 };

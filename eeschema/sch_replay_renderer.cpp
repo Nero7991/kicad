@@ -28,9 +28,12 @@
 #include <gal/cairo/cairo_print.h>
 #include <gal/gal_display_options.h>
 #include <pgm_base.h>
+#include <sch_edit_journal.h>
 #include <sch_journal_applier.h>
 #include <sch_painter.h>
 #include <sch_screen.h>
+#include <sch_sheet.h>
+#include <sch_sheet_path.h>
 #include <sch_view.h>
 #include <schematic.h>
 #include <settings/color_settings.h>
@@ -89,6 +92,36 @@ BOX2I SCH_REPLAY_RENDERER::Extents()
 {
     SCH_SCREEN* s = screen();
     return s ? ScreenExtents( s ) : BOX2I();
+}
+
+
+wxString SCH_REPLAY_RENDERER::SheetName()
+{
+    SCHEMATIC*  schematic = m_applier.GetSchematic();
+    SCH_SCREEN* s = screen();
+    wxString    file = wxString::FromUTF8( m_sheetKey );
+
+    if( !schematic || !s )
+        return file;
+
+    file = wxString::FromUTF8( SCH_EDIT_JOURNAL::ScreenKey( s, *schematic ) );
+
+    // A sheet file used several times goes by its first name in the hierarchy.
+    for( const SCH_SHEET_PATH& path : schematic->Hierarchy() )
+    {
+        if( path.LastScreen() != s )
+            continue;
+
+        wxString name = path.Last()->GetName();
+
+        if( s == schematic->RootScreen() )
+            name = _( "Root" );
+
+        if( !name.IsEmpty() )
+            return wxString::Format( wxS( "%s (%s)" ), name, file );
+    }
+
+    return file;
 }
 
 

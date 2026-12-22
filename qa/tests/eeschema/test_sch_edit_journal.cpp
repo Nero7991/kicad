@@ -836,4 +836,192 @@ BOOST_AUTO_TEST_CASE( ChangedSymbolKeepsOldLibrarySymbol )
 }
 
 
+namespace
+{
+/// A sub-sheet screen and a symbol on it whose definition the root sheet does not have.
+struct SUB_SHEET_SYMBOL
+{
+    explicit SUB_SHEET_SYMBOL( SCHEMATIC& aSchematic )
+    {
+        SCH_SCREEN* root = aSchematic.RootScreen();
+        SCH_SCREENS screens( aSchematic.Root() );
+
+        for( SCH_SCREEN* candidate = screens.GetFirst(); candidate && !symbol; candidate = screens.GetNext() )
+        {
+            if( candidate == root || candidate == aSchematic.Root().GetScreen() )
+                continue;
+
+            for( SCH_ITEM* item : candidate->Items().OfType( SCH_SYMBOL_T ) )
+            {
+                SCH_SYMBOL* sym = static_cast<SCH_SYMBOL*>( item );
+
+                if( sym->GetLibSymbolRef() && !root->GetLibSymbols().count( sym->GetSchSymbolLibraryName() ) )
+                {
+                    screen = candidate;
+                    symbol = sym;
+                    break;
+                }
+            }
+        }
+    }
+
+    SCH_SCREEN* screen = nullptr;
+    SCH_SYMBOL* symbol = nullptr;
+};
+
+
+SCH_SYMBOL* findSymbol( SCHEMATIC& aSchematic, const KIID& aId )
+{
+    SCH_SCREENS screens( aSchematic.Root() );
+
+    for( SCH_SCREEN* screen = screens.GetFirst(); screen; screen = screens.GetNext() )
+    {
+        for( SCH_ITEM* item : screen->Items().OfType( SCH_SYMBOL_T ) )
+        {
+            if( item->m_Uuid == aId )
+                return static_cast<SCH_SYMBOL*>( item );
+        }
+    }
+
+    return nullptr;
+}
+} // namespace
+
+
+// A symbol on a sub-sheet is recorded with its library definition, once, also when the root
+// sheet does not use that part.
+BOOST_AUTO_TEST_CASE( SubSheetSymbolCarriesDefinition )
+{
+    LOCALE_IO dummy;
+
+    SCH_JOURNAL_APPLIER live;
+    BOOST_REQUIRE( live.LoadState( projectFiles() ) );
+    SCHEMATIC&       sch = *live.GetSchematic();
+    SUB_SHEET_SYMBOL sub( sch );
+    BOOST_REQUIRE( sub.symbol );
+
+    std::string definition = "(symbol \"" + sub.symbol->GetSchSymbolLibraryName().ToStdString() + "\"";
+
+    for( bool own : { false, true } )
+    {
+        std::string state = SCH_EDIT_JOURNAL::FormatItem( sub.symbol, sub.screen, sch, own );
+        size_t      first = state.find( definition );
+
+        BOOST_CHECK_MESSAGE( first != std::string::npos, "no definition, own = " << own );
+        BOOST_CHECK( first == std::string::npos || state.find( definition, first + 1 ) == std::string::npos );
+    }
+}
+
+
+// Journals written before that was fixed lack the definition; replay takes it from a later
+// snapshot.
+BOOST_AUTO_TEST_CASE( MissingDefinitionComesFromLaterSnapshot )
+{
+    LOCALE_IO dummy;
+
+    SCH_JOURNAL_APPLIER live;
+    BOOST_REQUIRE( live.LoadState( projectFiles() ) );
+    SCHEMATIC&       sch = *live.GetSchematic();
+    JOURNAL_FILES    complete = live.SaveState();
+    SUB_SHEET_SYMBOL sub( sch );
+    BOOST_REQUIRE( sub.symbol );
+
+    const KIID     id = sub.symbol->m_Uuid;
+    const wxString name = sub.symbol->GetSchSymbolLibraryName();
+    const int      pins = (int) sub.symbol->GetLibSymbolRef()->GetPinCount();
+    BOOST_REQUIRE_GT( pins, 0 );
+
+    // What the old code recorded: the instance without (lib_symbols ...).
+    std::string state = SCH_EDIT_JOURNAL::FormatItem( sub.symbol, sub.screen, sch );
+    size_t      instance = state.find( "(symbol(lib_id" );
+
+    if( instance == std::string::npos )
+        instance = state.find( "(lib_id" ) == std::string::npos ? 0 : state.rfind( "(symbol", state.find( "(lib_id" ) );
+
+    state = state.substr( instance );
+    BOOST_REQUIRE( state.find( "(lib_symbols" ) == std::string::npos );
+
+    EDIT_JOURNAL_CHANGE add;
+    add.kiid = id.AsStdString();
+    add.itemType = "SCH_SYMBOL";
+    add.sheet = SCH_EDIT_JOURNAL::ScreenKey( sub.screen, sch );
+    add.change = "add";
+    add.after = state;
+
+    // The design before the symbol was placed: no other user of its definition either.
+    std::vector<SCH_ITEM*> users;
+
+    for( SCH_ITEM* item : sub.screen->Items().OfType( SCH_SYMBOL_T ) )
+    {
+        if( static_cast<SCH_SYMBOL*>( item )->GetSchSymbolLibraryName() == name )
+            users.push_back( item );
+    }
+
+    for( SCH_ITEM* item : users )
+        sub.screen->Remove( item );
+
+    EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::SCH );
+    BOOST_REQUIRE( journal.Open( m_path ) );
+    journal.LogSnapshot( wxS( "Open" ), live.SaveState() );
+    journal.LogCommit( wxS( "Place" ), { add } );
+    journal.LogSnapshot( wxS( "Save" ), complete );
+    journal.Flush();
+
+    for( SCH_ITEM* item : users )
+        delete item;
+
+    JOURNAL_REPLAYER    replayer( EDIT_JOURNAL::EDITOR::SCH );
+    SCH_JOURNAL_APPLIER replay;
+    BOOST_REQUIRE( replayer.Open( m_path ) );
+    BOOST_REQUIRE_EQUAL( replayer.GetEvents().size(), 3 );
+    replayer.SetApplier( &replay );
+    BOOST_REQUIRE( replayer.SeekTo( 1 ) );
+
+    SCH_SYMBOL* placed = findSymbol( *replay.GetSchematic(), id );
+    BOOST_REQUIRE( placed );
+    BOOST_REQUIRE( placed->GetLibSymbolRef() );
+    BOOST_CHECK_EQUAL( (int) placed->GetLibSymbolRef()->GetPinCount(), pins );
+}
+
+
+// "--follow": the sheet shown at each event.
+BOOST_AUTO_TEST_CASE( FollowedSheets )
+{
+    EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::SCH );
+    BOOST_REQUIRE( journal.Open( m_path ) );
+
+    auto change = []( const std::string& aSheet, const std::string& aId )
+    {
+        EDIT_JOURNAL_CHANGE c;
+        c.kiid = aId;
+        c.itemType = "SCH_LINE";
+        c.sheet = aSheet;
+        c.change = "add";
+        c.after = "(wire)";
+        return c;
+    };
+
+    journal.LogSnapshot( wxS( "Open" ), { { "root.kicad_sch", "x" } } );
+    EDIT_JOURNAL::SEQ a = journal.LogCommit( wxS( "a" ), { change( "a.kicad_sch", "1" ) } );
+    journal.LogCommit( wxS( "both" ),
+                       { change( "b.kicad_sch", "2" ), change( "b.kicad_sch", "3" ), change( "a.kicad_sch", "4" ) } );
+    journal.LogCommit( wxS( "more b" ), { change( "root.kicad_sch", "5" ), change( "b.kicad_sch", "6" ),
+                                          change( "b.kicad_sch", "7" ) } );
+    journal.LogSnapshot( wxS( "Save" ), { { "root.kicad_sch", "y" } } );
+    journal.LogUndo( wxS( "a" ), a );
+    journal.Flush();
+
+    JOURNAL_REPLAYER replayer( EDIT_JOURNAL::EDITOR::SCH );
+    BOOST_REQUIRE( replayer.Open( m_path ) );
+
+    // Before the first edit: the first edited sheet.  An event that touches the sheet on screen
+    // does not switch; otherwise the sheet with the most changes wins.
+    std::vector<std::string> expected = { "a.kicad_sch", "a.kicad_sch", "a.kicad_sch",
+                                          "b.kicad_sch", "b.kicad_sch", "a.kicad_sch" };
+    std::vector<std::string> actual = JournalFollowedSheets( replayer, 0, 5 );
+
+    BOOST_CHECK_EQUAL_COLLECTIONS( actual.begin(), actual.end(), expected.begin(), expected.end() );
+}
+
+
 BOOST_AUTO_TEST_SUITE_END()

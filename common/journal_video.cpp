@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <map>
 
 #ifndef _WIN32
 #include <cerrno>
@@ -441,6 +442,42 @@ void DrawJournalOverlay( wxImage& aImage, const wxString& aText )
 }
 
 
+std::vector<std::string> JournalFollowedSheets( JOURNAL_REPLAYER& aReplayer, int aFrom, int aTo )
+{
+    std::vector<std::string> sheets;
+    std::string              current;
+
+    for( int ii = aFrom; ii <= aTo; ++ii )
+    {
+        std::map<std::string, int> counts;
+
+        for( const JOURNAL_REPLAYER::CHANGE& change : aReplayer.RecordedChanges( ii ) )
+        {
+            if( !change.sheet.empty() )
+                counts[change.sheet]++;
+        }
+
+        if( !counts.empty() && !counts.count( current ) )
+        {
+            auto most = std::max_element( counts.begin(), counts.end(),
+                                          []( const auto& a, const auto& b )
+                                          {
+                                              return a.second < b.second;
+                                          } );
+
+            if( current.empty() )
+                std::fill( sheets.begin(), sheets.end(), most->first );
+
+            current = most->first;
+        }
+
+        sheets.push_back( current );
+    }
+
+    return sheets;
+}
+
+
 bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSource,
                          const JOURNAL_VIDEO_OPTIONS& aOptions, const std::function<bool( int, int )>& aProgress,
                          wxString* aMessage )
@@ -460,31 +497,38 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
     int to = aOptions.toIndex < 0 ? last : std::clamp( aOptions.toIndex, from, last );
     int total = to - from + 1;
 
-    // Pass 1: a fixed camera covering the design at every event in the range.
-    BOX2I framing;
-    bool  haveFraming = false;
+    // Which sheet each event shows; one unnamed sheet unless following.
+    std::vector<std::string> sheets( total );
+
+    if( aOptions.follow )
+        sheets = JournalFollowedSheets( aReplayer, from, to );
+
+    // Pass 1: a fixed camera per sheet, covering it at every event that shows it.
+    std::map<std::string, BOX2I> framings;
 
     for( int ii = from; ii <= to; ++ii )
     {
         aSource.BeforeSeek();
         aReplayer.SeekTo( ii );
+
+        if( aOptions.follow )
+            aSource.SetSheet( sheets[ii - from] );
+
         BOX2I box = aSource.Extents();
 
         if( box.GetWidth() > 0 && box.GetHeight() > 0 )
         {
-            if( haveFraming )
-                framing.Merge( box );
-            else
-                framing = box;
+            auto [it, added] = framings.try_emplace( sheets[ii - from], box );
 
-            haveFraming = true;
+            if( !added )
+                it->second.Merge( box );
         }
 
         if( aProgress && !aProgress( ii - from, 2 * total ) )
             return false;
     }
 
-    if( !haveFraming )
+    if( framings.empty() )
     {
         if( aMessage )
             *aMessage = wxS( "Nothing to draw in the selected range." );
@@ -493,7 +537,12 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
     }
 
     // 5% margin
-    framing.Inflate( std::max( framing.GetWidth(), framing.GetHeight() ) / 20 );
+    for( auto& [sheet, box] : framings )
+        box.Inflate( std::max( box.GetWidth(), box.GetHeight() ) / 20 );
+
+    // A sheet that is empty whenever it is shown still needs a camera.
+    for( const std::string& sheet : sheets )
+        framings.try_emplace( sheet, framings.begin()->second );
 
     JOURNAL_VIDEO_WRITER writer;
     wxString             note;
@@ -508,6 +557,7 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
 
     // Pass 2: render each event once and hold it for its share of time.
     double carried = 0.0;
+    double visit = 0.0; // seconds the current sheet has been on screen
     bool   ok = true;
 
     for( int ii = from; ii <= to && ok; ++ii )
@@ -520,6 +570,22 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
         if( aOptions.realTime )
         {
             seconds = ii < to ? std::clamp( events[ii + 1].ts - events[ii].ts, 0.0, aOptions.maxGap ) : 1.0;
+        }
+
+        if( aOptions.follow )
+        {
+            const std::string& sheet = sheets[ii - from];
+            bool               leaving = ii == to || sheets[ii + 1 - from] != sheet;
+
+            aSource.SetSheet( sheet );
+            visit += seconds;
+
+            // Hold a short visit, so the video does not flash from sheet to sheet.
+            if( leaving )
+            {
+                seconds += std::max( 0.0, aOptions.minVisit - visit );
+                visit = 0.0;
+            }
         }
 
         carried += seconds * aOptions.fps;
@@ -538,7 +604,7 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
         for( const JOURNAL_ITEM_STATE& state : aReplayer.StatesForEvent( ii ) )
             changed.emplace_back( wxString::FromUTF8( state.kiid ) );
 
-        wxImage frame = aSource.Render( framing, changed );
+        wxImage frame = aSource.Render( framings.at( sheets[ii - from] ), changed );
 
         if( !frame.IsOk() )
         {
@@ -555,6 +621,11 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
             if( event.kind == "undo" || event.kind == "redo" )
                 label = wxString::Format( wxS( "%s: %s" ), event.kind == "undo" ? wxS( "Undo" ) : wxS( "Redo" ),
                                           label );
+
+            wxString sheetName = aSource.SheetName();
+
+            if( !sheetName.IsEmpty() )
+                label << wxS( "    " ) << sheetName;
 
             wxString text = wxString::Format( wxS( "%s    %s    %d / %d" ),
                                               wxDateTime( (time_t) event.ts ).FormatISOCombined( ' ' ), label, ii + 1,

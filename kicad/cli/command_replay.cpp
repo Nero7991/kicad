@@ -40,6 +40,7 @@
 #define ARG_OVERLAY "--overlay"
 #define ARG_NO_REFILL "--no-refill"
 #define ARG_SHEET "--sheet"
+#define ARG_FOLLOW "--follow"
 
 
 CLI::REPLAY_COMMAND::REPLAY_COMMAND( bool aIsBoard ) :
@@ -84,7 +85,7 @@ CLI::REPLAY_COMMAND::REPLAY_COMMAND( bool aIsBoard ) :
             .flag();
 
     m_argParser.add_argument( ARG_OVERLAY )
-            .help( UTF8STDSTR( _( "Draw the event label, time and counter on each frame" ) ) )
+            .help( UTF8STDSTR( _( "Draw the event label, time, sheet and counter on each frame" ) ) )
             .flag();
 
     if( aIsBoard )
@@ -101,6 +102,11 @@ CLI::REPLAY_COMMAND::REPLAY_COMMAND( bool aIsBoard ) :
                 .help( UTF8STDSTR( _( "Sheet file to render, relative to the project; '/' is the "
                                       "root sheet" ) ) )
                 .metavar( "FILE" );
+
+        m_argParser.add_argument( ARG_FOLLOW )
+                .help( UTF8STDSTR( _( "Show the sheet each event changed, so one video covers the "
+                                      "whole schematic; not with --sheet" ) ) )
+                .flag();
     }
 }
 
@@ -126,7 +132,16 @@ int CLI::REPLAY_COMMAND::doPerform( KIWAY& aKiway )
     if( m_isBoard )
         job->m_refillZones = !m_argParser.get<bool>( ARG_NO_REFILL );
     else
+    {
         job->m_sheet = From_UTF8( m_argParser.get<std::string>( ARG_SHEET ).c_str() );
+        job->m_follow = m_argParser.get<bool>( ARG_FOLLOW );
+
+        if( job->m_follow && m_argParser.is_used( ARG_SHEET ) )
+        {
+            wxFprintf( stderr, _( "--follow and --sheet cannot be used together\n" ) );
+            return EXIT_CODES::ERR_ARGS;
+        }
+    }
 
     wxString size = From_UTF8( m_argParser.get<std::string>( ARG_SIZE ).c_str() );
     long     width = 0;

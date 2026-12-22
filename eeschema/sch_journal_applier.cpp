@@ -60,6 +60,46 @@ bool endsWith( const std::string& aText, const std::string& aSuffix )
 }
 
 
+/// The "(lib_symbols ...)" block of a schematic file, or an empty string.
+std::string libSymbolsBlock( const std::string& aContent )
+{
+    size_t start = aContent.find( "(lib_symbols" );
+
+    if( start == std::string::npos )
+        return {};
+
+    int  depth = 0;
+    bool quoted = false;
+
+    for( size_t ii = start; ii < aContent.size(); ++ii )
+    {
+        char c = aContent[ii];
+
+        if( quoted )
+        {
+            if( c == '\\' )
+                ++ii;
+            else if( c == '"' )
+                quoted = false;
+        }
+        else if( c == '"' )
+        {
+            quoted = true;
+        }
+        else if( c == '(' )
+        {
+            ++depth;
+        }
+        else if( c == ')' && --depth == 0 )
+        {
+            return aContent.substr( start, ii + 1 - start );
+        }
+    }
+
+    return {};
+}
+
+
 /// Sheets outside the project folder are keyed "../x.kicad_sch"; the replayed project sits this
 /// many folders deep in its generation folder so such sheets still land inside the work dir.
 constexpr int PROJECT_DEPTH = 4;
@@ -416,8 +456,17 @@ bool SCH_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
                     const auto& libSymbols = scratchScreen->GetLibSymbols();
                     auto        lib = libSymbols.find( symbol->GetSchSymbolLibraryName() );
 
+                    const LIB_SYMBOL* definition = nullptr;
+
                     if( lib != libSymbols.end() )
-                        symbol->SetLibSymbol( new LIB_SYMBOL( *lib->second ) );
+                        definition = lib->second;
+                    else
+                        definition = findDefinition( symbol->GetSchSymbolLibraryName(), state.sheet, screen );
+
+                    if( definition )
+                        symbol->SetLibSymbol( new LIB_SYMBOL( *definition ) );
+                    else
+                        wxLogTrace( traceEditJournal, wxS( "Replay: no library symbol for %s" ), state.kiid );
                 }
             }
 
@@ -572,6 +621,96 @@ bool SCH_JOURNAL_APPLIER::Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates 
         m_schematic->RefreshHierarchy();
 
     return ok;
+}
+
+
+const LIB_SYMBOL* SCH_JOURNAL_APPLIER::findDefinition( const wxString& aName, const std::string& aSheet,
+                                                       SCH_SCREEN* aScreen )
+{
+    auto onScreen = aScreen->GetLibSymbols().find( aName );
+
+    if( onScreen != aScreen->GetLibSymbols().end() && onScreen->second )
+        return onScreen->second;
+
+    if( !m_history )
+        return nullptr;
+
+    // The next snapshot that has it: of this sheet, else of any sheet.
+    const std::vector<JOURNAL_EVENT>& events = m_history->GetEvents();
+
+    for( int ii = m_historyIndex + 1; ii < (int) events.size(); ++ii )
+    {
+        if( events[ii].kind != "snapshot" )
+            continue;
+
+        const SHEET_DEFINITIONS& sheets = snapshotDefinitions( ii );
+        const LIB_SYMBOL*        found = nullptr;
+
+        for( const auto& [sheet, definitions] : sheets )
+        {
+            auto it = definitions.find( aName );
+
+            if( it == definitions.end() )
+                continue;
+
+            if( sheet == aSheet )
+                return it->second.get();
+
+            if( !found )
+                found = it->second.get();
+        }
+
+        if( found )
+            return found;
+    }
+
+    return nullptr;
+}
+
+
+const SCH_JOURNAL_APPLIER::SHEET_DEFINITIONS& SCH_JOURNAL_APPLIER::snapshotDefinitions( int aIndex )
+{
+    auto known = m_snapshotDefinitions.find( aIndex );
+
+    if( known != m_snapshotDefinitions.end() )
+        return known->second;
+
+    SHEET_DEFINITIONS& sheets = m_snapshotDefinitions[aIndex];
+
+    for( const auto& [key, content] : m_history->SnapshotFiles( aIndex ) )
+    {
+        if( !endsWith( key, "." + FILEEXT::KiCadSchematicFileExtension ) )
+            continue;
+
+        std::string block = libSymbolsBlock( content );
+
+        if( block.empty() )
+            continue;
+
+        SCH_SHEET   sheet;
+        SCH_SCREEN* screen = new SCH_SCREEN( m_schematic.get() );
+        sheet.SetScreen( screen );
+
+        try
+        {
+            STRING_LINE_READER reader( block, wxS( "journal" ) );
+            SCH_IO_KICAD_SEXPR io;
+            io.LoadContent( reader, &sheet );
+        }
+        catch( const IO_ERROR& e )
+        {
+            wxLogTrace( traceEditJournal, wxS( "Replay: cannot parse library symbols of %s: %s" ), key, e.What() );
+            continue;
+        }
+
+        for( const auto& [name, symbol] : screen->GetLibSymbols() )
+        {
+            if( symbol )
+                sheets[key][name] = std::make_unique<LIB_SYMBOL>( *symbol );
+        }
+    }
+
+    return sheets;
 }
 
 

@@ -31,6 +31,7 @@
 
 #include <journal_replayer.h>
 
+class LIB_SYMBOL;
 class PROJECT;
 class SCHEMATIC;
 class SCH_SCREEN;
@@ -65,6 +66,8 @@ public:
     /// Free the replayed schematic and unload its private project now.
     void Release() { releaseState(); }
 
+    void ForgetHistory() override { m_snapshotDefinitions.clear(); }
+
 private:
     bool writeFiles( const JOURNAL_FILES& aFiles, const wxString& aProjectDir, std::string* aProjectKey,
                      std::string* aProjectContent, wxString* aRootFile );
@@ -75,6 +78,18 @@ private:
     /// The screen a new sheet item in aParent refers to: an existing one, one set aside when
     /// its sheet was deleted, or a new empty screen.
     SCH_SCREEN* screenForSheetFile( const wxString& aFileName, SCH_SCREEN* aParent );
+
+    /// Library symbols by sheet key, then name.
+    using SHEET_DEFINITIONS = std::map<std::string, std::map<wxString, std::unique_ptr<LIB_SYMBOL>>>;
+
+    /**
+     * The library symbol aName for a symbol on aScreen whose record lacks it.  Journals written
+     * before 2026-12-22 recorded symbols on sub-sheets without their definition.  Taken from the
+     * screen, else from the next snapshot that has it.  @return nullptr if there is none.
+     */
+    const LIB_SYMBOL* findDefinition( const wxString& aName, const std::string& aSheet, SCH_SCREEN* aScreen );
+
+    const SHEET_DEFINITIONS& snapshotDefinitions( int aIndex );
 
 private:
     wxString                   m_workDir;       ///< private temp dir, removed on destruction
@@ -87,4 +102,7 @@ private:
 
     /// Sub-screens of deleted sheets, by absolute file name.
     std::map<wxString, SCH_SCREEN*> m_detachedScreens;
+
+    /// Definitions already read from snapshots, by event index.
+    std::map<int, SHEET_DEFINITIONS> m_snapshotDefinitions;
 };

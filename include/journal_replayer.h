@@ -36,6 +36,7 @@
 #include <journal_snapshot_codec.h>
 #include <kiid.h>
 
+class JOURNAL_REPLAYER;
 struct sqlite3;
 
 
@@ -95,6 +96,17 @@ public:
 
     /// Put each item into the given state: replace, add or remove it by KIID.
     virtual bool Apply( const std::vector<JOURNAL_ITEM_STATE>& aStates ) = 0;
+
+    /// Drop anything remembered from the journal; called when the journal or applier changes.
+    virtual void ForgetHistory() {}
+
+protected:
+    friend class JOURNAL_REPLAYER;
+
+    /// During Apply() from a replayer: that replayer and the index of the event being applied,
+    /// for looking up what an event's own record lacks.  Null otherwise.
+    JOURNAL_REPLAYER* m_history = nullptr;
+    int               m_historyIndex = -1;
 };
 
 

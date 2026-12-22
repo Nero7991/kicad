@@ -144,6 +144,7 @@ static int runSchReplayJob( JOB* aJob, REPORTER* aReporter )
         options.eventsPerSecond = job->m_eventsPerSecond;
         options.realTime = job->m_realTime;
         options.overlay = job->m_overlay;
+        options.follow = job->m_follow;
         options.toIndex = target;
 
         int lastPercent = -1;

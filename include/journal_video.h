@@ -92,6 +92,12 @@ public:
     /// Called before every replayer seek, while the previous model is still alive.
     virtual void BeforeSeek() {}
 
+    /// Choose the sheet to draw, by its journal key (schematic only).
+    virtual void SetSheet( const std::string& aKey ) {}
+
+    /// Name of the sheet being drawn, for the caption; empty if there is only one.
+    virtual wxString SheetName() { return wxEmptyString; }
+
     /// Extents of the design in its current replayed state (world units).
     virtual BOX2I Extents() = 0;
 
@@ -109,7 +115,9 @@ struct JOURNAL_VIDEO_OPTIONS
     double   eventsPerSecond = 10.0; ///< used when realTime is false
     bool     realTime = false;       ///< play at recorded pace, idle gaps capped at maxGap
     double   maxGap = 2.0;           ///< seconds
-    bool     overlay = false;        ///< draw event label, time and counter
+    bool     overlay = false;        ///< draw event label, time, sheet and counter
+    bool     follow = false;         ///< show the sheet each event changed (schematic only)
+    double   minVisit = 1.0;         ///< seconds a sheet stays on screen when following
     int      fromIndex = 0;
     int      toIndex = -1; ///< -1: last event
 };
@@ -118,13 +126,21 @@ struct JOURNAL_VIDEO_OPTIONS
 /**
  * Drive aReplayer through its events and write one or more frames per event.
  * The camera is fixed to the union of the design extents over the whole range, so the view
- * never jumps.  Timing comes from the frame count, not the wall clock.
+ * never jumps; when following, each sheet has its own fixed camera.  Timing comes from the frame count, not the wall clock.
  *
  * @param aProgress called with (done, total); return false to cancel.
  */
 bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSource,
                          const JOURNAL_VIDEO_OPTIONS& aOptions, const std::function<bool( int, int )>& aProgress,
                          wxString* aMessage );
+
+
+/**
+ * The sheet to show at each event from aFrom to aTo when following the edits: the sheet the
+ * event changed.  It switches only when an event leaves the current sheet untouched, then to the
+ * sheet with the most changes.  Events before the first edit show the first edited sheet.
+ */
+std::vector<std::string> JournalFollowedSheets( JOURNAL_REPLAYER& aReplayer, int aFrom, int aTo );
 
 
 /// Draw a caption strip at the bottom of aImage (headless; uses cairo, not wxDC).

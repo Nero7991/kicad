@@ -46,6 +46,9 @@ public:
     BOX2I   Extents() override;
     wxImage Render( const BOX2I& aFraming, const std::vector<KIID>& aHighlight ) override;
 
+    void     SetSheet( const std::string& aKey ) override { m_sheetKey = aKey; }
+    wxString SheetName() override;
+
     static BOX2I ScreenExtents( SCH_SCREEN* aScreen );
 
     static wxImage RenderScreen( SCHEMATIC& aSchematic, SCH_SCREEN* aScreen, const BOX2I& aFraming, int aWidth,

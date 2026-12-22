@@ -84,6 +84,9 @@ bool JOURNAL_REPLAYER::Open( const wxString& aPath, wxString* aError )
 {
     Close();
 
+    if( m_applier )
+        m_applier->ForgetHistory();
+
     if( sqlite3_open_v2( aPath.utf8_str(), &m_db, SQLITE_OPEN_READONLY, nullptr ) != SQLITE_OK )
     {
         if( aError )
@@ -160,6 +163,10 @@ void JOURNAL_REPLAYER::Close()
 void JOURNAL_REPLAYER::SetApplier( JOURNAL_APPLIER* aApplier )
 {
     m_applier = aApplier;
+
+    if( m_applier )
+        m_applier->ForgetHistory();
+
     ClearKeyframes();
     m_position = -1;
     m_lastAnchor = -1;
@@ -372,7 +379,22 @@ bool JOURNAL_REPLAYER::applyEvent( int aIndex )
     if( m_readError )
         return false;
 
-    bool ok = m_applier->Apply( states );
+    m_applier->m_history = this;
+    m_applier->m_historyIndex = aIndex;
+
+    bool ok = false;
+
+    try
+    {
+        ok = m_applier->Apply( states );
+    }
+    catch( ... )
+    {
+        m_applier->m_history = nullptr;
+        throw;
+    }
+
+    m_applier->m_history = nullptr;
 
     // Never preserve a state that did not apply cleanly.
     if( ok && aIndex - m_lastAnchor >= KEYFRAME_INTERVAL )
