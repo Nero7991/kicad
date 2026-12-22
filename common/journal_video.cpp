@@ -442,12 +442,45 @@ void DrawJournalOverlay( wxImage& aImage, const wxString& aText )
 }
 
 
-std::vector<std::string> JournalFollowedSheets( JOURNAL_REPLAYER& aReplayer, int aFrom, int aTo )
+std::vector<int> JournalShownEvents( const JOURNAL_REPLAYER& aReplayer, int aFrom, int aTo, bool aSkipUndone )
+{
+    const std::vector<JOURNAL_EVENT>& events = aReplayer.GetEvents();
+    std::vector<int>                  shown;
+    std::map<int64_t, int>            applied; // commit id: index of the event that last applied it
+
+    for( int ii = aFrom; ii <= aTo; ++ii )
+    {
+        const JOURNAL_EVENT& event = events[ii];
+
+        shown.push_back( ii );
+
+        if( event.kind == "commit" )
+        {
+            applied[event.id] = ii;
+        }
+        else if( event.kind == "redo" )
+        {
+            applied[event.ref] = ii;
+        }
+        else if( event.kind == "undo" && aSkipUndone )
+        {
+            auto it = applied.find( event.ref );
+
+            if( it != applied.end() )
+                shown.erase( std::lower_bound( shown.begin(), shown.end(), it->second ), shown.end() );
+        }
+    }
+
+    return shown;
+}
+
+
+std::vector<std::string> JournalFollowedSheets( JOURNAL_REPLAYER& aReplayer, const std::vector<int>& aEvents )
 {
     std::vector<std::string> sheets;
     std::string              current;
 
-    for( int ii = aFrom; ii <= aTo; ++ii )
+    for( int ii : aEvents )
     {
         std::map<std::string, int> counts;
 
@@ -495,36 +528,38 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
     int last = (int) events.size() - 1;
     int from = std::clamp( aOptions.fromIndex, 0, last );
     int to = aOptions.toIndex < 0 ? last : std::clamp( aOptions.toIndex, from, last );
-    int total = to - from + 1;
+
+    const std::vector<int> shown = JournalShownEvents( aReplayer, from, to, aOptions.skipUndone );
+    const int              total = (int) shown.size();
 
     // Which sheet each event shows; one unnamed sheet unless following.
     std::vector<std::string> sheets( total );
 
     if( aOptions.follow )
-        sheets = JournalFollowedSheets( aReplayer, from, to );
+        sheets = JournalFollowedSheets( aReplayer, shown );
 
     // Pass 1: a fixed camera per sheet, covering it at every event that shows it.
     std::map<std::string, BOX2I> framings;
 
-    for( int ii = from; ii <= to; ++ii )
+    for( int pos = 0; pos < total; ++pos )
     {
         aSource.BeforeSeek();
-        aReplayer.SeekTo( ii );
+        aReplayer.SeekTo( shown[pos] );
 
         if( aOptions.follow )
-            aSource.SetSheet( sheets[ii - from] );
+            aSource.SetSheet( sheets[pos] );
 
         BOX2I box = aSource.Extents();
 
         if( box.GetWidth() > 0 && box.GetHeight() > 0 )
         {
-            auto [it, added] = framings.try_emplace( sheets[ii - from], box );
+            auto [it, added] = framings.try_emplace( sheets[pos], box );
 
             if( !added )
                 it->second.Merge( box );
         }
 
-        if( aProgress && !aProgress( ii - from, 2 * total ) )
+        if( aProgress && !aProgress( pos, 2 * total ) )
             return false;
     }
 
@@ -560,8 +595,11 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
     double visit = 0.0; // seconds the current sheet has been on screen
     bool   ok = true;
 
-    for( int ii = from; ii <= to && ok; ++ii )
+    for( int pos = 0; pos < total && ok; ++pos )
     {
+        const int  ii = shown[pos];
+        const bool isLast = pos == total - 1;
+
         aSource.BeforeSeek();
         aReplayer.SeekTo( ii );
 
@@ -569,13 +607,13 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
 
         if( aOptions.realTime )
         {
-            seconds = ii < to ? std::clamp( events[ii + 1].ts - events[ii].ts, 0.0, aOptions.maxGap ) : 1.0;
+            seconds = !isLast ? std::clamp( events[shown[pos + 1]].ts - events[ii].ts, 0.0, aOptions.maxGap ) : 1.0;
         }
 
         if( aOptions.follow )
         {
-            const std::string& sheet = sheets[ii - from];
-            bool               leaving = ii == to || sheets[ii + 1 - from] != sheet;
+            const std::string& sheet = sheets[pos];
+            bool               leaving = isLast || sheets[pos + 1] != sheet;
 
             aSource.SetSheet( sheet );
             visit += seconds;
@@ -593,7 +631,7 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
 
         // Faster than one event per frame: skip events until a frame is due (the last always
         // gets one).
-        if( frames == 0 && ii < to )
+        if( frames == 0 && !isLast )
             continue;
 
         frames = std::max( 1, frames );
@@ -604,7 +642,7 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
         for( const JOURNAL_ITEM_STATE& state : aReplayer.StatesForEvent( ii ) )
             changed.emplace_back( wxString::FromUTF8( state.kiid ) );
 
-        wxImage frame = aSource.Render( framings.at( sheets[ii - from] ), changed );
+        wxImage frame = aSource.Render( framings.at( sheets[pos] ), changed );
 
         if( !frame.IsOk() )
         {
@@ -637,7 +675,7 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
         for( int f = 0; f < frames && ok; ++f )
             ok = writer.AddFrame( frame );
 
-        if( aProgress && !aProgress( total + ii - from, 2 * total ) )
+        if( aProgress && !aProgress( total + pos, 2 * total ) )
         {
             writer.Close();
             return false;

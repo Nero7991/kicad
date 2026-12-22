@@ -117,6 +117,7 @@ struct JOURNAL_VIDEO_OPTIONS
     double   maxGap = 2.0;           ///< seconds
     bool     overlay = false;        ///< draw event label, time, sheet and counter
     bool     follow = false;         ///< show the sheet each event changed (schematic only)
+    bool     skipUndone = false;     ///< leave out edits that were later undone
     double   minVisit = 1.0;         ///< seconds a sheet stays on screen when following
     int      fromIndex = 0;
     int      toIndex = -1; ///< -1: last event
@@ -136,11 +137,18 @@ bool ExportJournalVideo( JOURNAL_REPLAYER& aReplayer, JOURNAL_FRAME_SOURCE& aSou
 
 
 /**
- * The sheet to show at each event from aFrom to aTo when following the edits: the sheet the
- * event changed.  It switches only when an event leaves the current sheet untouched, then to the
+ * The events from aFrom to aTo a video shows, by index.  With aSkipUndone, an undo hides
+ * everything from the commit (or redo) it reverts up to itself: the design is then back where it
+ * was before that edit, so what remains is still a continuous history.
+ */
+std::vector<int> JournalShownEvents( const JOURNAL_REPLAYER& aReplayer, int aFrom, int aTo, bool aSkipUndone );
+
+
+/**
+ * The sheet to show at each of aEvents when following the edits: the sheet the event changed.  It switches only when an event leaves the current sheet untouched, then to the
  * sheet with the most changes.  Events before the first edit show the first edited sheet.
  */
-std::vector<std::string> JournalFollowedSheets( JOURNAL_REPLAYER& aReplayer, int aFrom, int aTo );
+std::vector<std::string> JournalFollowedSheets( JOURNAL_REPLAYER& aReplayer, const std::vector<int>& aEvents );
 
 
 /// Draw a caption strip at the bottom of aImage (headless; uses cairo, not wxDC).

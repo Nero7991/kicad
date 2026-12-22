@@ -120,6 +120,7 @@ The replay window works on a private copy of the design; the open document is ne
 | `--events-per-second N` | Playback speed, default 10 |
 | `--real-time` | Use the recorded timing instead, idle gaps capped at 2 s |
 | `--overlay` | Draw the event label, time, sheet (schematic) and counter on each frame |
+| `--skip-undone` | Video only: leave out edits that were later undone, their undo, and anything between |
 | `--no-refill` | Board only: skip zone refill (faster) |
 | `--sheet FILE` | Schematic only: sheet file to render, `/` for the root sheet |
 | `--follow` | Schematic only: show the sheet each event changed, at least 1 s per visit; not with `--sheet` |

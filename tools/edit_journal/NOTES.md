@@ -503,3 +503,9 @@ item's own screen, or a scratch sheet with an empty screen when the symbol's own
 `sch replay --video --follow` shows the sheet each event changed (`JournalFollowedSheets`): it
 switches only when an event leaves the current sheet untouched, each sheet has its own fixed
 camera, and each visit lasts at least `minVisit` (1 s). `--overlay` names the sheet.
+
+`--skip-undone` (board and schematic; `JournalShownEvents`) hides, for each undo, everything from
+the commit or redo it reverts up to the undo. The state after the undo is the state before that
+edit, so the rest stays continuous. An edit that undo does not cover (connection clean-up, a
+settings snapshot) made in between is hidden too and appears with the next shown event. A redo is
+shown as an edit. The caption keeps the journal's own event numbers, so they jump.

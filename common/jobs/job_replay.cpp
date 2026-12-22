@@ -35,6 +35,7 @@ JOB_REPLAY::JOB_REPLAY( const std::string& aType ) :
         m_realTime( false ),
         m_overlay( false ),
         m_refillZones( true ),
+        m_skipUndone( false ),
         m_follow( false )
 {
 }

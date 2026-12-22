@@ -144,6 +144,7 @@ static int runSchReplayJob( JOB* aJob, REPORTER* aReporter )
         options.eventsPerSecond = job->m_eventsPerSecond;
         options.realTime = job->m_realTime;
         options.overlay = job->m_overlay;
+        options.skipUndone = job->m_skipUndone;
         options.follow = job->m_follow;
         options.toIndex = target;
 

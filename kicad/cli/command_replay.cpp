@@ -41,6 +41,7 @@
 #define ARG_NO_REFILL "--no-refill"
 #define ARG_SHEET "--sheet"
 #define ARG_FOLLOW "--follow"
+#define ARG_SKIP_UNDONE "--skip-undone"
 
 
 CLI::REPLAY_COMMAND::REPLAY_COMMAND( bool aIsBoard ) :
@@ -88,6 +89,10 @@ CLI::REPLAY_COMMAND::REPLAY_COMMAND( bool aIsBoard ) :
             .help( UTF8STDSTR( _( "Draw the event label, time, sheet and counter on each frame" ) ) )
             .flag();
 
+    m_argParser.add_argument( ARG_SKIP_UNDONE )
+            .help( UTF8STDSTR( _( "Leave edits that were later undone, and their undo, out of the video" ) ) )
+            .flag();
+
     if( aIsBoard )
     {
         m_argParser.add_argument( ARG_NO_REFILL )
@@ -128,6 +133,7 @@ int CLI::REPLAY_COMMAND::doPerform( KIWAY& aKiway )
     job->m_eventsPerSecond = m_argParser.get<double>( ARG_EVENTS_PER_SECOND );
     job->m_realTime = m_argParser.get<bool>( ARG_REAL_TIME );
     job->m_overlay = m_argParser.get<bool>( ARG_OVERLAY );
+    job->m_skipUndone = m_argParser.get<bool>( ARG_SKIP_UNDONE );
 
     if( m_isBoard )
         job->m_refillZones = !m_argParser.get<bool>( ARG_NO_REFILL );

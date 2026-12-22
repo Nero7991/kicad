@@ -140,6 +140,7 @@ static int runPcbReplayJob( JOB* aJob, REPORTER* aReporter )
         options.eventsPerSecond = job->m_eventsPerSecond;
         options.realTime = job->m_realTime;
         options.overlay = job->m_overlay;
+        options.skipUndone = job->m_skipUndone;
         options.toIndex = target;
 
         int lastPercent = -1;

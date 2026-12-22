@@ -984,6 +984,51 @@ BOOST_AUTO_TEST_CASE( MissingDefinitionComesFromLaterSnapshot )
 }
 
 
+// "--skip-undone": the events a video shows.
+BOOST_AUTO_TEST_CASE( ShownEventsSkipUndone )
+{
+    EDIT_JOURNAL journal( EDIT_JOURNAL::EDITOR::SCH );
+    BOOST_REQUIRE( journal.Open( m_path ) );
+
+    auto commit = [&]( const std::string& aId )
+    {
+        EDIT_JOURNAL_CHANGE c;
+        c.kiid = aId;
+        c.itemType = "SCH_LINE";
+        c.sheet = "root.kicad_sch";
+        c.change = "add";
+        c.after = "(wire)";
+        return journal.LogCommit( wxS( "edit" ), { c } );
+    };
+
+    journal.LogSnapshot( wxS( "Open" ), { { "root.kicad_sch", "x" } } ); // 0
+    EDIT_JOURNAL::SEQ kept = commit( "1" );                              // 1, undone and redone
+    EDIT_JOURNAL::SEQ first = commit( "2" );                             // 2, undone
+    journal.LogSnapshot( wxS( "Save" ), { { "root.kicad_sch", "y" } } ); // 3, holds an undone edit
+    EDIT_JOURNAL::SEQ second = commit( "3" );                            // 4, undone
+    journal.LogUndo( wxS( "edit" ), second );                            // 5
+    journal.LogUndo( wxS( "edit" ), first );                             // 6
+    journal.LogUndo( wxS( "edit" ), kept );                              // 7
+    journal.LogRedo( wxS( "edit" ), kept );                              // 8
+    commit( "4" );                                                       // 9
+    journal.Flush();
+
+    JOURNAL_REPLAYER replayer( EDIT_JOURNAL::EDITOR::SCH );
+    BOOST_REQUIRE( replayer.Open( m_path ) );
+    BOOST_REQUIRE_EQUAL( replayer.GetEvents().size(), 10 );
+
+    auto check = [&]( int aTo, bool aSkip, const std::vector<int>& aExpected )
+    {
+        std::vector<int> actual = JournalShownEvents( replayer, 0, aTo, aSkip );
+        BOOST_CHECK_EQUAL_COLLECTIONS( actual.begin(), actual.end(), aExpected.begin(), aExpected.end() );
+    };
+
+    check( 9, true, { 0, 8, 9 } );
+    check( 5, true, { 0, 1, 2, 3 } ); // a video that ends before the later undos
+    check( 9, false, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 } );
+}
+
+
 // "--follow": the sheet shown at each event.
 BOOST_AUTO_TEST_CASE( FollowedSheets )
 {
@@ -1018,7 +1063,7 @@ BOOST_AUTO_TEST_CASE( FollowedSheets )
     // does not switch; otherwise the sheet with the most changes wins.
     std::vector<std::string> expected = { "a.kicad_sch", "a.kicad_sch", "a.kicad_sch",
                                           "b.kicad_sch", "b.kicad_sch", "a.kicad_sch" };
-    std::vector<std::string> actual = JournalFollowedSheets( replayer, 0, 5 );
+    std::vector<std::string> actual = JournalFollowedSheets( replayer, { 0, 1, 2, 3, 4, 5 } );
 
     BOOST_CHECK_EQUAL_COLLECTIONS( actual.begin(), actual.end(), expected.begin(), expected.end() );
 }
